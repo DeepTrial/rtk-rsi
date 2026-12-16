@@ -678,7 +678,6 @@ fn migrate_commands_filter_name(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-
 fn migrate_engine_tables(conn: &Connection) -> Result<()> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS classifier_cache (

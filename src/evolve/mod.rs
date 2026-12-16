@@ -160,9 +160,38 @@ const STRUCTURED_OUTPUT_MARKERS: &[&str] = &[
     "--machine-readable",
 ];
 
-/// Whether an unhandled base command is a safe learning candidate.
-/// Pure — unit-tested directly.
-fn candidate_ok(base_command: &str, example: &str) -> bool {
+/// Shell keywords and builtins that must never become filter keys — they leak
+/// into command history from multiline scripts and wrapper forms like
+/// `command -v rtk`. (`time`/`timeout` are process wrappers, same story.)
+const SHELL_WORDS: &[&str] = &[
+    "break",
+    "builtin",
+    "command",
+    "continue",
+    "declare",
+    "eval",
+    "exec",
+    "export",
+    "local",
+    "noglob",
+    "nocorrect",
+    "read",
+    "readonly",
+    "return",
+    "set",
+    "shift",
+    "test",
+    "time",
+    "typeset",
+    "unset",
+    "let",
+    "true",
+    "false",
+];
+
+/// Syntactic validity of a base command, independent of any example sighting.
+/// Also used to prune already-learned filters when the guards tighten.
+fn base_syntactically_valid(base_command: &str) -> bool {
     let base = base_command.trim();
     if base.is_empty() || base.len() > 64 {
         return false;
@@ -179,11 +208,28 @@ fn candidate_ok(base_command: &str, example: &str) -> bool {
         }
     }
     let first = base.split_whitespace().next().unwrap_or("");
+    // A leading dash is a flag, not a command (`-d`, `-t` leak from segment
+    // splits); a leading '.' is a path/script; '=' is an env assignment.
+    if first.starts_with('-') || first.starts_with('.') || first.contains('=') {
+        return false;
+    }
+    if SHELL_WORDS.contains(&first) {
+        return false;
+    }
     if DENYLIST.contains(&first) {
         return false;
     }
     // Never shadow a dedicated Rust module or rtk's own meta commands.
     if crate::core::toml_filter::is_rtk_reserved_command(first) {
+        return false;
+    }
+    true
+}
+
+/// Whether an unhandled base command is a safe learning candidate.
+/// Pure — unit-tested directly.
+fn candidate_ok(base_command: &str, example: &str) -> bool {
+    if !base_syntactically_valid(base_command) {
         return false;
     }
     // Structured-output consumers would break under a truncation filter.
@@ -486,6 +532,9 @@ pub struct EvolveOutcome {
     /// Filters relaxed this run (regression below the revoke level):
     /// (base_command, new relax level).
     pub relaxed: Vec<(String, usize)>,
+    /// Filters pruned because their base fails the (tightened) candidate
+    /// guards — e.g. `-d` or `break` learned by an older evolve.
+    pub pruned: Vec<String>,
     pub active_filters: usize,
     pub dry_run: bool,
 }
@@ -784,6 +833,39 @@ pub fn run_evolve(
     let report = discover::build_report(None, true, cfg.since_days, 0)?;
     let mut state = read_state();
 
+    // --- Guard-tightening prune: drop already-learned filters whose base no
+    // longer passes the syntactic guards (e.g. after an evolve upgrade adds
+    // rules). No tombstone needed — candidate_ok blocks relearning anyway.
+    let mut pruned: Vec<String> = Vec::new();
+    {
+        let blocks = read_blocks();
+        let keep: Vec<(String, String)> = blocks
+            .into_iter()
+            .filter(|(name, block)| {
+                let ok = existing_bases(block)
+                    .first()
+                    .is_some_and(|b| base_syntactically_valid(b));
+                if !ok {
+                    pruned.push(name.clone());
+                }
+                ok
+            })
+            .collect();
+        if !dry_run && !pruned.is_empty() {
+            write_blocks(&keep)?;
+            let mut state0 = read_state();
+            for name in &pruned {
+                state0.learned.remove(name);
+                append_log(&format!(
+                    "{} pruned `{}` (fails candidate guards)",
+                    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+                    name
+                ));
+            }
+            write_state(&state0);
+        }
+    }
+
     // --- Regression pass: revoke learned filters whose commands keep erroring.
     let mut revoked: Vec<(String, usize, usize)> = Vec::new();
     let mut relaxed: Vec<(String, usize)> = Vec::new();
@@ -924,6 +1006,7 @@ pub fn run_evolve(
         candidates,
         revoked,
         relaxed,
+        pruned,
         active_filters: active,
         dry_run,
     })
@@ -1153,6 +1236,15 @@ pub fn run(opts: EvolveOpts<'_>) -> Result<()> {
     if quiet {
         return Ok(());
     }
+    if !outcome.pruned.is_empty() {
+        println!(
+            "rtk evolve: pruned {} filter{} failing the candidate guards: {}",
+            outcome.pruned.len(),
+            if outcome.pruned.len() == 1 { "" } else { "s" },
+            outcome.pruned.join(", ")
+        );
+        println!();
+    }
     if !outcome.relaxed.is_empty() {
         let verb = if outcome.dry_run {
             "would relax"
@@ -1282,6 +1374,26 @@ mod tests {
         assert!(!candidate_ok("git status", "git status"));
         assert!(!candidate_ok("./deploy.sh", "./deploy.sh --fast"));
         assert!(!candidate_ok("foo$(bar)", "foo$(bar) baz"));
+    }
+
+    #[test]
+    fn candidate_ok_denies_flags_keywords_and_assignments() {
+        // Flags leaking from segment splits (`cmd | -d x` style corruption)
+        assert!(!base_syntactically_valid("-d"));
+        assert!(!base_syntactically_valid("-t"));
+        // Shell keywords/builtins from multiline scripts and `command -v` wrappers
+        for w in [
+            "break", "command", "builtin", "export", "local", "test", "time",
+        ] {
+            assert!(!base_syntactically_valid(w), "{w}");
+        }
+        // Env assignments are not commands
+        assert!(!base_syntactically_valid("FOO=bar"));
+        // Leading-dot scripts
+        assert!(!base_syntactically_valid(".env-setup"));
+        // Real tools still pass
+        assert!(base_syntactically_valid("jj status"));
+        assert!(base_syntactically_valid("kb-webui"));
     }
 
     #[test]
