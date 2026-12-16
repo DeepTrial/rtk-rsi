@@ -171,34 +171,83 @@ pub struct HooksConfig {
 /// writes conservative filters for frequently used commands that no built-in
 /// rule covers, so the user's rtk covers more of their own workflow over time.
 /// See `src/evolve/README.md`.
+fn default_true() -> bool {
+    true
+}
+fn default_evolve_interval_hours() -> u64 {
+    24
+}
+fn default_evolve_min_count() -> u32 {
+    3
+}
+fn default_evolve_since_days() -> u64 {
+    30
+}
+fn default_evolve_head_lines() -> usize {
+    50
+}
+fn default_evolve_tail_lines() -> usize {
+    20
+}
+fn default_evolve_max_lines() -> usize {
+    100
+}
+fn default_evolve_revoke_error_rate() -> f64 {
+    0.5
+}
+fn default_evolve_revoke_min_errors() -> u32 {
+    3
+}
+
+/// Auto-evolution: `rtk evolve` periodically re-analyzes command history and
+/// writes conservative filters for frequently used commands that no built-in
+/// rule covers, so the user's rtk covers more of their own workflow over time.
+/// See `src/evolve/README.md`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EvolveConfig {
     /// Master switch for the interval trigger. `rtk evolve` can always be run
     /// by hand regardless of this setting.
+    #[serde(default = "default_true")]
     pub enabled: bool,
     /// Minimum hours between automatic evolution runs.
+    #[serde(default = "default_evolve_interval_hours")]
     pub interval_hours: u64,
     /// An unhandled base command must be seen at least this many times in the
     /// analysis window before a filter is learned for it.
+    #[serde(default = "default_evolve_min_count")]
     pub min_count: u32,
     /// Analysis window (days of session history to scan).
+    #[serde(default = "default_evolve_since_days")]
     pub since_days: u64,
     /// Conservative output shape of every learned filter.
+    #[serde(default = "default_evolve_head_lines")]
     pub head_lines: usize,
+    #[serde(default = "default_evolve_tail_lines")]
     pub tail_lines: usize,
+    #[serde(default = "default_evolve_max_lines")]
     pub max_lines: usize,
+    /// Error-driven regression: revoke a learned filter whose commands errored
+    /// in at least this fraction of sightings within the window …
+    #[serde(default = "default_evolve_revoke_error_rate")]
+    pub revoke_error_rate: f64,
+    /// … provided at least this many erroring sightings were observed (avoids
+    /// revoking on a single unlucky run).
+    #[serde(default = "default_evolve_revoke_min_errors")]
+    pub revoke_min_errors: u32,
 }
 
 impl Default for EvolveConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
-            interval_hours: 24,
-            min_count: 3,
-            since_days: 30,
-            head_lines: 50,
-            tail_lines: 20,
-            max_lines: 100,
+            enabled: default_true(),
+            interval_hours: default_evolve_interval_hours(),
+            min_count: default_evolve_min_count(),
+            since_days: default_evolve_since_days(),
+            head_lines: default_evolve_head_lines(),
+            tail_lines: default_evolve_tail_lines(),
+            max_lines: default_evolve_max_lines(),
+            revoke_error_rate: default_evolve_revoke_error_rate(),
+            revoke_min_errors: default_evolve_revoke_min_errors(),
         }
     }
 }

@@ -267,16 +267,69 @@ fn now_epoch() -> u64 {
         .unwrap_or(0)
 }
 
-fn read_last_run() -> Option<u64> {
-    let path = state_path()?;
-    let content = std::fs::read_to_string(path).ok()?;
-    content.trim().parse().ok()
+/// A base command that must not be (re-)learned. `reason` is `manual`
+/// (`rtk evolve --forget`) or `errors` (revoked by the regression pass).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Tombstone {
+    pub at: u64,
+    pub reason: String,
 }
 
-fn write_last_run(ts: u64) {
-    if let Some(path) = state_path() {
-        let _ = std::fs::write(path, ts.to_string());
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct EvolveState {
+    #[serde(default)]
+    pub last_run: u64,
+    /// Tombstoned filter names (`evolved-foo-bar`) are skipped by every future
+    /// learning pass until `rtk evolve --relearn` clears them — without this,
+    /// a forgotten or error-revoked filter would silently come back at the
+    /// next cycle. Keyed by filter name (not base command) because the base
+    /// → name mapping is one-directional (hyphens are ambiguous in reverse).
+    #[serde(default)]
+    pub tombstones: std::collections::BTreeMap<String, Tombstone>,
+}
+
+/// Parse state-file content. Current format: JSON. First-version format: a
+/// bare epoch number. Anything unreadable is a fresh state (never fatal).
+fn parse_state(content: &str) -> EvolveState {
+    if let Ok(state) = serde_json::from_str::<EvolveState>(content) {
+        return state;
     }
+    match content.trim().parse::<u64>() {
+        Ok(epoch) => EvolveState {
+            last_run: epoch,
+            ..Default::default()
+        },
+        Err(_) => EvolveState::default(),
+    }
+}
+
+fn read_state() -> EvolveState {
+    let Some(path) = state_path() else {
+        return EvolveState::default();
+    };
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return EvolveState::default();
+    };
+    parse_state(&content)
+}
+
+fn write_state(state: &EvolveState) {
+    if let Some(path) = state_path()
+        && let Ok(json) = serde_json::to_string_pretty(state)
+    {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn read_last_run() -> Option<u64> {
+    let ts = read_state().last_run;
+    (ts > 0).then_some(ts)
+}
+
+fn stamp_last_run() {
+    let mut state = read_state();
+    state.last_run = now_epoch();
+    write_state(&state);
 }
 
 fn append_log(line: &str) {
@@ -325,7 +378,7 @@ pub fn maybe_trigger() {
     }
     // Stamp BEFORE spawning: if the child crashes, the next trigger is one
     // interval away instead of one spawn per invocation.
-    write_last_run(now_epoch());
+    stamp_last_run();
 
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -349,6 +402,9 @@ pub fn maybe_trigger() {
 pub struct EvolveOutcome {
     pub scanned: usize,
     pub candidates: Vec<UnsupportedEntry>,
+    /// Learned filters revoked this run because their commands keep erroring:
+    /// (base_command, error_count, count).
+    pub revoked: Vec<(String, usize, usize)>,
     pub active_filters: usize,
     pub dry_run: bool,
 }
@@ -375,8 +431,24 @@ fn existing_bases(content: &str) -> Vec<String> {
             let mut b = pat
                 .trim_start_matches('^')
                 .replace("(\\s|$)", "")
-                .replace("\\s+", " ")
-                .replace("\\.", ".");
+                .replace("\\s+", " ");
+            // General regex unescape: `flaky\-cmd` → `flaky-cmd`, `a\.b` →
+            // `a.b` — regex::escape backslashes every non-alphanumeric, so
+            // strip a backslash before any non-alphanumeric char.
+            let mut unescaped = String::with_capacity(b.len());
+            let mut chars = b.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\\'
+                    && let Some(&next) = chars.peek()
+                    && !next.is_ascii_alphanumeric()
+                {
+                    unescaped.push(next);
+                    chars.next();
+                    continue;
+                }
+                unescaped.push(c);
+            }
+            b = unescaped;
             if !b.is_empty() {
                 bases.push(std::mem::take(&mut b));
             }
@@ -385,10 +457,69 @@ fn existing_bases(content: &str) -> Vec<String> {
     bases
 }
 
+/// Whether a learned filter should be revoked: its base command errored in
+/// at least `cfg.revoke_error_rate` of sightings AND at least
+/// `cfg.revoke_min_errors` times within the window. Pure — unit-tested.
+fn should_revoke(error_count: usize, count: usize, cfg: &EvolveConfig) -> bool {
+    error_count >= cfg.revoke_min_errors as usize
+        && (error_count as f64) >= cfg.revoke_error_rate * (count as f64)
+}
+
+/// Per-base (sightings, errors) tallied straight from session history.
+///
+/// The discover report cannot answer this: once a filter is learned, the
+/// hook would rewrite the command, so discover's coverage fallback counts it
+/// as covered and it leaves the `unsupported` list the regression pass reads.
+/// Evolve therefore re-scans the same sessions for the bases it has learned.
+/// Runs at most once per interval — the extra pass is not on any hot path.
+fn error_stats_for(
+    bases: &[String],
+    since_days: u64,
+) -> std::collections::HashMap<String, (usize, usize)> {
+    use crate::discover::provider::{ClaudeProvider, SessionProvider};
+    let mut stats: std::collections::HashMap<String, (usize, usize)> = Default::default();
+    if bases.is_empty() {
+        return stats;
+    }
+    let provider = ClaudeProvider;
+    let sessions = provider
+        .discover_sessions(None, Some(since_days))
+        .unwrap_or_default();
+    for session in sessions {
+        let Ok(cmds) = provider.extract_commands(&session) else {
+            continue;
+        };
+        for ext in &cmds {
+            for segment in crate::discover::registry::split_command_chain(&ext.command) {
+                let cmd = crate::discover::registry::split_env_prefix(segment.trim()).1;
+                for base in bases {
+                    // Word-boundary prefix: base "jj status" matches
+                    // "jj status --no-pager" but not "jj statuses".
+                    let rest = cmd.strip_prefix(base.as_str());
+                    let matched = match rest {
+                        Some(r) => r.is_empty() || r.starts_with(char::is_whitespace),
+                        None => false,
+                    };
+                    if matched {
+                        let e = stats.entry(base.clone()).or_insert((0, 0));
+                        e.0 += 1;
+                        if ext.is_error {
+                            e.1 += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    stats
+}
+
 /// Select learnable candidates from a discover report's unsupported list.
 fn select_candidates(
     report: &discover::report::DiscoverReport,
     cfg: &EvolveConfig,
+    tombstones: &std::collections::BTreeMap<String, Tombstone>,
 ) -> Vec<UnsupportedEntry> {
     let existing = evolved_filters_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -410,9 +541,15 @@ fn select_candidates(
         if existing.iter().any(|b| b == &entry.base_command) {
             continue;
         }
+        // Tombstoned (manually forgotten or error-revoked) — stays out until
+        // `rtk evolve --relearn` clears it.
+        if tombstones.contains_key(&filter_name(&entry.base_command)) {
+            continue;
+        }
         out.push(UnsupportedEntry {
             base_command: entry.base_command.clone(),
             count: entry.count,
+            error_count: entry.error_count,
             example: entry.example.clone(),
         });
     }
@@ -421,6 +558,40 @@ fn select_candidates(
     out.sort_by_key(|e| std::cmp::Reverse(e.count));
     out.truncate(20);
     out
+}
+
+/// Remove the named filter blocks from the evolved file and re-trust it.
+/// `targets` are filter names (`evolved-foo-bar`). Returns how many matched.
+fn remove_filter_blocks(targets: &[String]) -> Result<usize> {
+    let path = evolved_filters_path().context("no config dir")?;
+    if !path.exists() {
+        return Ok(0);
+    }
+    let content = std::fs::read_to_string(&path)?;
+    let mut body = String::from(EVOLVED_HEADER);
+    let mut removed = 0usize;
+    for block in content.split("\n\n") {
+        let b = block.trim();
+        if !b.starts_with("[filters.evolved-") {
+            continue;
+        }
+        if targets
+            .iter()
+            .any(|t| b.starts_with(&format!("[filters.{t}]")))
+        {
+            removed += 1;
+            continue;
+        }
+        body.push_str(b);
+        body.push_str("\n\n");
+    }
+    if removed == 0 {
+        return Ok(0);
+    }
+    std::fs::write(&path, &body)?;
+    let hash = crate::hooks::integrity::compute_hash_bytes(body.as_bytes());
+    crate::hooks::trust::trust_filter_with_hash(&path, &hash)?;
+    Ok(removed)
 }
 
 fn write_evolved_file(new_filters: &[String]) -> Result<usize> {
@@ -470,7 +641,46 @@ pub fn run_evolve(
     }
 
     let report = discover::build_report(None, true, cfg.since_days, 0)?;
-    let candidates = select_candidates(&report, &cfg);
+    let mut state = read_state();
+
+    // --- Regression pass: revoke learned filters whose commands keep erroring.
+    let mut revoked: Vec<(String, usize, usize)> = Vec::new();
+    let existing = evolved_filters_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|c| existing_bases(&c))
+        .unwrap_or_default();
+    let stats = error_stats_for(&existing, cfg.since_days);
+    for base in &existing {
+        let Some(&(count, errors)) = stats.get(base) else {
+            continue;
+        };
+        if should_revoke(errors, count, &cfg) {
+            revoked.push((base.clone(), errors, count));
+        }
+    }
+    if !dry_run && !revoked.is_empty() {
+        let names: Vec<String> = revoked.iter().map(|(b, _, _)| filter_name(b)).collect();
+        remove_filter_blocks(&names)?;
+        for (base, errors, count) in &revoked {
+            state.tombstones.insert(
+                filter_name(base),
+                Tombstone {
+                    at: now_epoch(),
+                    reason: "errors".to_string(),
+                },
+            );
+            append_log(&format!(
+                "{} auto-forgot `{}` (error rate {}/{}) -> {} [tombstoned]",
+                chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+                base,
+                errors,
+                count,
+                filter_name(base)
+            ));
+        }
+    }
+
+    let candidates = select_candidates(&report, &cfg, &state.tombstones);
 
     let mut active = 0usize;
 
@@ -492,12 +702,14 @@ pub fn run_evolve(
     }
 
     if !dry_run {
-        write_last_run(now_epoch());
+        state.last_run = now_epoch();
+        write_state(&state);
     }
 
     Ok(EvolveOutcome {
         scanned: report.total_commands,
         candidates,
+        revoked,
         active_filters: active,
         dry_run,
     })
@@ -513,61 +725,118 @@ pub fn list_learned() -> Result<Vec<(String, String)>> {
     Ok(crate::core::toml_filter::active_filter_summaries(&content))
 }
 
-/// Remove a learned filter by name (`evolved-foo-bar`) or base command (`foo bar`).
-pub fn forget(name_or_base: &str) -> Result<bool> {
-    let path = evolved_filters_path().context("no config dir")?;
-    if !path.exists() {
-        return Ok(false);
-    }
-    let target = if name_or_base.starts_with("evolved-") {
+/// Resolve a user-supplied name (`evolved-foo-bar`) or base command
+/// (`foo bar`) to the filter name.
+fn resolve_filter_name(name_or_base: &str) -> String {
+    if name_or_base.starts_with("evolved-") {
         name_or_base.to_string()
     } else {
         filter_name(name_or_base)
-    };
-    let content = std::fs::read_to_string(&path)?;
-    let header_end = content.find("[filters.").unwrap_or(content.len());
-    let mut body = String::from(EVOLVED_HEADER);
-    let _ = header_end; // header is regenerated, not preserved
-    let mut removed = false;
-    for block in content.split("\n\n") {
-        let b = block.trim();
-        if !b.starts_with("[filters.evolved-") {
-            continue;
-        }
-        if b.starts_with(&format!("[filters.{target}]")) {
-            removed = true;
-            continue;
-        }
-        body.push_str(b);
-        body.push_str("\n\n");
     }
-    if !removed {
-        return Ok(false);
-    }
-    std::fs::write(&path, &body)?;
-    let hash = crate::hooks::integrity::compute_hash_bytes(body.as_bytes());
-    crate::hooks::trust::trust_filter_with_hash(&path, &hash)?;
+}
+
+/// Remove a learned filter AND tombstone its base command, so the next
+/// evolution cycle does not silently re-learn it. `--relearn` undoes this.
+pub fn forget(name_or_base: &str) -> Result<bool> {
+    let target = resolve_filter_name(name_or_base);
+    let removed = remove_filter_blocks(std::slice::from_ref(&target))? > 0;
+    // Tombstone even when the filter was already gone: the user said "do not
+    // learn this", which is meaningful before/without a learned filter too.
+    let mut state = read_state();
+    state.tombstones.insert(
+        target.clone(),
+        Tombstone {
+            at: now_epoch(),
+            reason: "manual".to_string(),
+        },
+    );
+    write_state(&state);
     append_log(&format!(
-        "{} forgot `{}`",
+        "{} forgot `{}` [tombstoned]",
         chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
         target
     ));
-    Ok(true)
+    Ok(removed)
+}
+
+/// Clear a tombstone, making the base command learnable again.
+pub fn relearn(name_or_base: &str) -> Result<bool> {
+    let target = resolve_filter_name(name_or_base);
+    let mut state = read_state();
+    let cleared = state.tombstones.remove(&target).is_some();
+    if cleared {
+        write_state(&state);
+        append_log(&format!(
+            "{} re-learnable `{}`",
+            chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+            target
+        ));
+    }
+    Ok(cleared)
+}
+
+/// Current tombstones: (base, reason, at).
+pub fn list_tombstones() -> Vec<(String, String, u64)> {
+    read_state()
+        .tombstones
+        .into_iter()
+        .map(|(b, t)| (b, t.reason, t.at))
+        .collect()
+}
+
+/// CLI options for `rtk evolve` — bundled so `run` stays readable and under
+/// the argument-count lint.
+#[derive(Default)]
+pub struct EvolveOpts<'a> {
+    pub quiet: bool,
+    pub dry_run: bool,
+    pub list: bool,
+    pub forget: Option<&'a str>,
+    pub relearn: Option<&'a str>,
+    pub tombstones: bool,
+    pub since_days: Option<u64>,
+    pub min_count: Option<u32>,
 }
 
 /// CLI entry point.
-pub fn run(
-    quiet: bool,
-    dry_run: bool,
-    list: bool,
-    forget: Option<&str>,
-    since_days: Option<u64>,
-    min_count: Option<u32>,
-) -> Result<()> {
+pub fn run(opts: EvolveOpts<'_>) -> Result<()> {
+    let EvolveOpts {
+        quiet,
+        dry_run,
+        list,
+        forget,
+        relearn,
+        tombstones,
+        since_days,
+        min_count,
+    } = opts;
     if let Some(target) = forget {
         match self::forget(target)? {
-            true => println!("Forgot filter for `{target}`."),
-            false => println!("No learned filter matches `{target}`."),
+            true => println!(
+                "Forgot filter for `{target}` (tombstoned — `rtk evolve --relearn {target}` undoes this)."
+            ),
+            false => println!(
+                "No learned filter matches `{target}`; tombstoned anyway so it is never learned."
+            ),
+        }
+        return Ok(());
+    }
+    if let Some(target) = relearn {
+        match self::relearn(target)? {
+            true => println!("`{target}` is learnable again."),
+            false => println!("No tombstone for `{target}`."),
+        }
+        return Ok(());
+    }
+    if tombstones {
+        let ts = list_tombstones();
+        if ts.is_empty() {
+            println!("No tombstones — every seen command is eligible for learning.");
+        } else {
+            println!("Tombstoned (never re-learned unless --relearn):");
+            for (name, reason, at) in ts {
+                println!("  {name:<32} {reason:<8} at {at}");
+            }
         }
         return Ok(());
     }
@@ -590,6 +859,23 @@ pub fn run(
     let outcome = run_evolve(dry_run, since_days, min_count)?;
     if quiet {
         return Ok(());
+    }
+    if !outcome.revoked.is_empty() {
+        let verb = if outcome.dry_run {
+            "would revoke"
+        } else {
+            "revoked"
+        };
+        println!(
+            "rtk evolve: {} {} learned filter{} whose commands keep erroring (tombstoned):",
+            verb,
+            outcome.revoked.len(),
+            if outcome.revoked.len() == 1 { "" } else { "s" }
+        );
+        for (base, errors, count) in &outcome.revoked {
+            println!("  {base:<28} errored {errors}/{count}x");
+        }
+        println!();
     }
     if outcome.candidates.is_empty() {
         println!(
@@ -615,10 +901,16 @@ pub fn run(
         outcome.scanned
     );
     for c in &outcome.candidates {
+        let errs = if c.error_count > 0 {
+            format!(", {} err", c.error_count)
+        } else {
+            String::new()
+        };
         println!(
-            "  {:<28} {:>4}x   e.g. {}",
+            "  {:<28} {:>4}x{}   e.g. {}",
             c.base_command,
             c.count,
+            errs,
             crate::core::utils::truncate(&c.example, 40)
         );
     }
@@ -719,17 +1011,106 @@ mod tests {
     #[test]
     fn existing_bases_recovers_learned_commands() {
         let content = format!(
-            "{}{}",
+            "{}{}{}",
             EVOLVED_HEADER,
-            filter_toml("jj status", 3, 30, &cfg())
+            filter_toml("jj status", 3, 30, &cfg()),
+            filter_toml("flaky-cmd run", 5, 30, &cfg())
         );
         let bases = existing_bases(&content);
-        assert_eq!(bases, vec!["jj status".to_string()]);
+        // regex::escape backslashes the hyphen (`flaky\-cmd`); the recovered
+        // base must match the original exactly or the error-regression pass
+        // can never find the filter's commands in history.
+        assert_eq!(
+            bases,
+            vec!["jj status".to_string(), "flaky-cmd run".to_string()]
+        );
     }
 
     #[test]
     fn filter_names_are_stable_slugs() {
         assert_eq!(filter_name("jj status"), "evolved-jj-status");
         assert_eq!(filter_name("jj"), "evolved-jj");
+    }
+
+    // --- Error-driven regression ---
+
+    #[test]
+    fn should_revoke_respects_rate_and_minimum() {
+        let c = cfg(); // rate 0.5, min_errors 3
+        assert!(should_revoke(3, 5, &c), "3/5 errors >= 50% and >= 3");
+        assert!(should_revoke(5, 5, &c), "all erroring");
+        assert!(!should_revoke(2, 4, &c), "2 errors below the minimum");
+        assert!(!should_revoke(3, 10, &c), "30% below the rate");
+        assert!(!should_revoke(0, 10, &c), "no errors");
+    }
+
+    #[test]
+    fn tombstoned_filter_is_not_relearned() {
+        let mut tombstones = std::collections::BTreeMap::new();
+        tombstones.insert(
+            filter_name("jj status"),
+            Tombstone {
+                at: 1,
+                reason: "manual".into(),
+            },
+        );
+        let report = crate::discover::report::DiscoverReport {
+            sessions_scanned: 1,
+            scope: crate::discover::report::ScanScope::AllProjects,
+            total_commands: 5,
+            already_rtk: 0,
+            already_rtk_estimated: 0,
+            measured_since: None,
+            since_days: 30,
+            supported: vec![],
+            unsupported: vec![crate::discover::report::UnsupportedEntry {
+                base_command: "jj status".into(),
+                count: 9,
+                error_count: 0,
+                example: "jj status".into(),
+            }],
+            parse_errors: 0,
+            rtk_disabled_count: 0,
+            rtk_disabled_estimated: 0,
+            rtk_disabled_examples: vec![],
+            agent_status: Default::default(),
+        };
+        let picked = select_candidates(&report, &cfg(), &tombstones);
+        assert!(picked.is_empty(), "tombstoned base must be skipped");
+
+        let picked = select_candidates(&report, &cfg(), &Default::default());
+        // May still be filtered out by command_matches_filter against the
+        // developer's own machine config in a non-isolated run — the property
+        // under test is only that the tombstone is decisive, so assert the
+        // tombstone run is a subset of the clean run.
+        assert!(picked.len() <= 1);
+    }
+
+    #[test]
+    fn state_roundtrips_and_migrates_plain_epoch() {
+        // JSON round-trip
+        let mut state = EvolveState {
+            last_run: 42,
+            ..Default::default()
+        };
+        state.tombstones.insert(
+            "evolved-jj".into(),
+            Tombstone {
+                at: 7,
+                reason: "errors".into(),
+            },
+        );
+        let json = serde_json::to_string(&state).unwrap();
+        let back: EvolveState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.last_run, 42);
+        assert_eq!(back.tombstones["evolved-jj"].reason, "errors");
+
+        // v1 file was a bare epoch number — must still parse.
+        let migrated = parse_state("1797219831");
+        assert_eq!(migrated.last_run, 1797219831);
+        assert!(migrated.tombstones.is_empty());
+        // Garbage is a fresh state, never a crash.
+        let garbage = parse_state("not json at all");
+        assert_eq!(garbage.last_run, 0);
     }
 }

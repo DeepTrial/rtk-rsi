@@ -53,8 +53,26 @@ max_lines = 100
 |---|---|---|
 | `evolved-filters.toml` | rtk | learned filters; goes through the same trust gate as `filters.toml` — re-trusted after every evolve write, a hand edit silently disables it until the next run |
 | `filters.toml` | user | hand-written filters; never touched by evolve |
-| `evolve-state.json` | rtk | last-run epoch for the interval trigger |
+| `evolve-state.json` | rtk | last-run epoch + tombstones (revoked/forgotten bases) |
 | `evolve.log` | rtk | append-only audit log of learned/forgotten filters |
+
+## Error-driven regression (negative feedback)
+
+Learning is only half of evolving. Every run also checks the filters it
+already shipped: per learned base command, sightings and tool_result errors
+are tallied straight from session history (the discover report cannot answer
+this — once covered, a command leaves its `unsupported` list, so evolve
+re-scans the sessions itself).
+
+A learned filter is **revoked and tombstoned** when its command errored in
+at least `evolve.revoke_error_rate` (default 50%) of sightings AND at least
+`evolve.revoke_min_errors` (default 3) times within the window. Revocation writes a tombstone so the next cycle does not simply
+re-learn the same filter — that would flap. `rtk evolve --relearn <name>`
+clears a tombstone; `--forget` now tombstones too (manual forget is a
+"never learn this" statement), and `--tombstones` lists them.
+
+Every learn / revoke / forget / relearn lands in `evolve.log` with the
+reason and the error counts.
 
 ## Guards
 
@@ -80,6 +98,8 @@ since_days = 30       # history window analyzed
 head_lines = 50       # learned-filter output shape
 tail_lines = 20
 max_lines = 100
+revoke_error_rate = 0.5   # revoke a learned filter erroring this often…
+revoke_min_errors = 3     # …with at least this many erroring sightings
 ```
 
 ## CLI
@@ -87,7 +107,9 @@ max_lines = 100
 - `rtk evolve` — run a cycle now
 - `rtk evolve --dry-run` — show candidates, write nothing
 - `rtk evolve --list` — show learned filters
-- `rtk evolve --forget <name|base>` — remove one
+- `rtk evolve --forget <name|base>` — remove one and never re-learn it
+- `rtk evolve --relearn <name|base>` — clear a tombstone
+- `rtk evolve --tombstones` — list forgotten / error-revoked commands
 - `rtk evolve --quiet` — trigger mode (no output)
 
 ## Relationship to `rtk learn`

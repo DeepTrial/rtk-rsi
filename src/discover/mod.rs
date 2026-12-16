@@ -321,6 +321,10 @@ struct SupportedBucket {
 /// Aggregation bucket for unsupported commands.
 struct UnsupportedBucket {
     count: usize,
+    /// How many sightings ended in a tool_result error — drives evolve's
+    /// regression pass (a learned filter whose commands keep erroring gets
+    /// revoked) and flags painful commands in the report.
+    error_count: usize,
     example: String,
 }
 
@@ -581,10 +585,14 @@ pub fn build_report(
                         let bucket = unsupported_map.entry(base_command).or_insert_with(|| {
                             UnsupportedBucket {
                                 count: 0,
+                                error_count: 0,
                                 example: part.to_string(),
                             }
                         });
                         bucket.count += 1;
+                        if ext_cmd.is_error {
+                            bucket.error_count += 1;
+                        }
                     }
                     Classification::Ignored => {
                         // Ground truth from the transcript itself — the model really
@@ -655,6 +663,7 @@ pub fn build_report(
         .map(|(base, bucket)| UnsupportedEntry {
             base_command: base,
             count: bucket.count,
+            error_count: bucket.error_count,
             example: bucket.example,
         })
         .collect();

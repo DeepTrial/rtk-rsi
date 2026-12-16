@@ -816,9 +816,16 @@ enum Commands {
         /// List currently learned filters
         #[arg(long)]
         list: bool,
-        /// Remove a learned filter by name or base command
+        /// Remove a learned filter by name or base command, and tombstone it
+        /// so it is never re-learned
         #[arg(long)]
         forget: Option<String>,
+        /// Clear a tombstone so the command becomes learnable again
+        #[arg(long)]
+        relearn: Option<String>,
+        /// List tombstoned commands (forgotten or error-revoked)
+        #[arg(long)]
+        tombstones: bool,
         /// Suppress output (used by the interval trigger)
         #[arg(long)]
         quiet: bool,
@@ -3552,18 +3559,22 @@ fn run_cli() -> Result<i32> {
             dry_run,
             list,
             forget,
+            relearn,
+            tombstones,
             quiet,
             since_days,
             min_count,
         } => {
-            evolve::run(
+            evolve::run(evolve::EvolveOpts {
                 quiet,
                 dry_run,
                 list,
-                forget.as_deref(),
+                forget: forget.as_deref(),
+                relearn: relearn.as_deref(),
+                tombstones,
                 since_days,
                 min_count,
-            )?;
+            })?;
             0
         }
 

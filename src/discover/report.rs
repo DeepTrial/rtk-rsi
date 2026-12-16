@@ -46,6 +46,11 @@ pub struct SupportedEntry {
 pub struct UnsupportedEntry {
     pub base_command: String,
     pub count: usize,
+    /// Sightings that ended in a tool_result error. `rtk evolve` revokes a
+    /// learned filter when its commands keep erroring, and surfaces
+    /// high-error unsupported commands as pain points.
+    #[serde(default)]
+    pub error_count: usize,
     pub example: String,
 }
 
