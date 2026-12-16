@@ -2,7 +2,7 @@ name: Build rtk-rsi
 
 on:
   push:
-    branches: [main, rtk-rsi]
+    branches: [main]
   workflow_dispatch:
 
 # Fork-only workflow: builds the rtk binary from the rtk-rsi branch
