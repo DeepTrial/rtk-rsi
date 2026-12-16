@@ -236,6 +236,7 @@ fn filter_toml(base_command: &str, count: usize, since_days: u64, cfg: &EvolveCo
          description = \"learned by rtk evolve: seen {count}x in the last {since_days}d\"\n\
          match_command = '{pattern}'\n\
          strip_ansi = true\n\
+         preserve_lines_matching = [\"(?i)(error|failed|panic|exception|fatal)\"]\n\
          truncate_lines_at = 2000\n\
          head_lines = {head}\n\
          tail_lines = {tail}\n\
@@ -275,10 +276,20 @@ pub struct Tombstone {
     pub reason: String,
 }
 
+/// Bookkeeping for one learned filter.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LearnedMeta {
+    pub learned_at: u64,
+}
+
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct EvolveState {
     #[serde(default)]
     pub last_run: u64,
+    /// When each filter was learned — the regression pass splits error stats
+    /// at this timestamp to compare pre- vs post-learning error rates.
+    #[serde(default)]
+    pub learned: std::collections::BTreeMap<String, LearnedMeta>,
     /// Tombstoned filter names (`evolved-foo-bar`) are skipped by every future
     /// learning pass until `rtk evolve --relearn` clears them — without this,
     /// a forgotten or error-revoked filter would silently come back at the
@@ -457,27 +468,56 @@ fn existing_bases(content: &str) -> Vec<String> {
     bases
 }
 
-/// Whether a learned filter should be revoked: its base command errored in
-/// at least `cfg.revoke_error_rate` of sightings AND at least
-/// `cfg.revoke_min_errors` times within the window. Pure — unit-tested.
-fn should_revoke(error_count: usize, count: usize, cfg: &EvolveConfig) -> bool {
-    error_count >= cfg.revoke_min_errors as usize
-        && (error_count as f64) >= cfg.revoke_error_rate * (count as f64)
+/// Whether a learned filter should be revoked, with attribution.
+///
+/// A truncation filter cannot change its command's exit code — a command that
+/// already errored before the filter existed is flaky, not broken by us, and
+/// revoking its filter would only lose coverage. Revoke therefore requires a
+/// genuine regression: post-learning error rate both above
+/// `cfg.revoke_error_rate` (with at least `cfg.revoke_min_errors` errors) AND
+/// at least `cfg.revoke_error_margin` above the pre-learning rate. Legacy
+/// filters without a learned-at timestamp get no pre baseline; the bar for
+/// them is 80% post-learning errors. Pure — unit-tested.
+fn should_revoke(
+    pre: (usize, usize),
+    post: (usize, usize),
+    has_learned_at: bool,
+    cfg: &EvolveConfig,
+) -> bool {
+    let (post_count, post_errors) = post;
+    if post_errors < cfg.revoke_min_errors as usize || post_count == 0 {
+        return false;
+    }
+    let post_rate = post_errors as f64 / post_count as f64;
+    if !has_learned_at {
+        return post_rate >= cfg.revoke_error_rate.max(0.8);
+    }
+    let (pre_count, pre_errors) = pre;
+    let pre_rate = if pre_count == 0 {
+        0.0
+    } else {
+        pre_errors as f64 / pre_count as f64
+    };
+    post_rate >= cfg.revoke_error_rate && post_rate >= pre_rate + cfg.revoke_error_margin
 }
 
-/// Per-base (sightings, errors) tallied straight from session history.
+/// (count, errors) for one side of the learned-at split.
+type Side = (usize, usize);
+/// Per-base stats: (pre-learning, post-learning).
+type SplitStats = std::collections::HashMap<String, (Side, Side)>;
+
+/// Per-base error stats tallied straight from session history, split at the
+/// filter's learned-at time: `((pre_count, pre_err), (post_count, post_err))`.
+/// Entries without a timestamp count as pre (they cannot prove a regression).
 ///
 /// The discover report cannot answer this: once a filter is learned, the
 /// hook would rewrite the command, so discover's coverage fallback counts it
 /// as covered and it leaves the `unsupported` list the regression pass reads.
 /// Evolve therefore re-scans the same sessions for the bases it has learned.
 /// Runs at most once per interval — the extra pass is not on any hot path.
-fn error_stats_for(
-    bases: &[String],
-    since_days: u64,
-) -> std::collections::HashMap<String, (usize, usize)> {
+fn error_stats_for(bases: &[(String, Option<u64>)], since_days: u64) -> SplitStats {
     use crate::discover::provider::{ClaudeProvider, SessionProvider};
-    let mut stats: std::collections::HashMap<String, (usize, usize)> = Default::default();
+    let mut stats: SplitStats = Default::default();
     if bases.is_empty() {
         return stats;
     }
@@ -492,7 +532,7 @@ fn error_stats_for(
         for ext in &cmds {
             for segment in crate::discover::registry::split_command_chain(&ext.command) {
                 let cmd = crate::discover::registry::split_env_prefix(segment.trim()).1;
-                for base in bases {
+                for (base, learned_at) in bases {
                     // Word-boundary prefix: base "jj status" matches
                     // "jj status --no-pager" but not "jj statuses".
                     let rest = cmd.strip_prefix(base.as_str());
@@ -501,10 +541,17 @@ fn error_stats_for(
                         None => false,
                     };
                     if matched {
-                        let e = stats.entry(base.clone()).or_insert((0, 0));
-                        e.0 += 1;
+                        let e = stats.entry(base.clone()).or_insert(((0, 0), (0, 0)));
+                        // No timestamp, or no learned-at: count as pre.
+                        let slot = match (ext.timestamp, learned_at) {
+                            (Some(ts), Some(at)) if ts >= (*at).min(i64::MAX as u64) as i64 => {
+                                &mut e.1
+                            }
+                            _ => &mut e.0,
+                        };
+                        slot.0 += 1;
                         if ext.is_error {
-                            e.1 += 1;
+                            slot.1 += 1;
                         }
                         break;
                     }
@@ -649,19 +696,29 @@ pub fn run_evolve(
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|c| existing_bases(&c))
         .unwrap_or_default();
-    let stats = error_stats_for(&existing, cfg.since_days);
-    for base in &existing {
-        let Some(&(count, errors)) = stats.get(base) else {
+    let bases_with_meta: Vec<(String, Option<u64>)> = existing
+        .iter()
+        .map(|b| {
+            (
+                b.clone(),
+                state.learned.get(&filter_name(b)).map(|m| m.learned_at),
+            )
+        })
+        .collect();
+    let stats = error_stats_for(&bases_with_meta, cfg.since_days);
+    for (base, learned_at) in &bases_with_meta {
+        let Some(&(pre, post)) = stats.get(base) else {
             continue;
         };
-        if should_revoke(errors, count, &cfg) {
-            revoked.push((base.clone(), errors, count));
+        if should_revoke(pre, post, learned_at.is_some(), &cfg) {
+            revoked.push((base.clone(), post.1, post.0));
         }
     }
     if !dry_run && !revoked.is_empty() {
         let names: Vec<String> = revoked.iter().map(|(b, _, _)| filter_name(b)).collect();
         remove_filter_blocks(&names)?;
         for (base, errors, count) in &revoked {
+            state.learned.remove(&filter_name(base));
             state.tombstones.insert(
                 filter_name(base),
                 Tombstone {
@@ -691,6 +748,12 @@ pub fn run_evolve(
             .collect();
         active = write_evolved_file(&blocks)?;
         for c in &candidates {
+            state.learned.insert(
+                filter_name(&c.base_command),
+                LearnedMeta {
+                    learned_at: now_epoch(),
+                },
+            );
             append_log(&format!(
                 "{} learned `{}` ({}x) -> {}",
                 chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
@@ -743,6 +806,7 @@ pub fn forget(name_or_base: &str) -> Result<bool> {
     // Tombstone even when the filter was already gone: the user said "do not
     // learn this", which is meaningful before/without a learned filter too.
     let mut state = read_state();
+    state.learned.remove(&target);
     state.tombstones.insert(
         target.clone(),
         Tombstone {
@@ -1035,13 +1099,22 @@ mod tests {
     // --- Error-driven regression ---
 
     #[test]
-    fn should_revoke_respects_rate_and_minimum() {
-        let c = cfg(); // rate 0.5, min_errors 3
-        assert!(should_revoke(3, 5, &c), "3/5 errors >= 50% and >= 3");
-        assert!(should_revoke(5, 5, &c), "all erroring");
-        assert!(!should_revoke(2, 4, &c), "2 errors below the minimum");
-        assert!(!should_revoke(3, 10, &c), "30% below the rate");
-        assert!(!should_revoke(0, 10, &c), "no errors");
+    fn should_revoke_requires_a_post_learning_regression() {
+        let c = cfg(); // rate 0.5, min_errors 3, margin 0.2
+        // Genuine regression: clean before, erroring after.
+        assert!(should_revoke((5, 0), (5, 4), true, &c), "0% -> 80%");
+        // Intrinsically flaky: errored just as much before the filter existed.
+        // A truncation filter cannot change the exit code — not our doing.
+        assert!(!should_revoke((5, 4), (5, 4), true, &c), "80% -> 80%");
+        // Increase below the margin.
+        assert!(!should_revoke((10, 6), (10, 7), true, &c), "60% -> 70%");
+        // Below the absolute rate.
+        assert!(!should_revoke((0, 0), (10, 4), true, &c), "0% -> 40%");
+        // Too few errors.
+        assert!(!should_revoke((0, 0), (4, 2), true, &c), "2 errors < min");
+        // Legacy filter without learned_at: absolute 80% bar.
+        assert!(should_revoke((0, 0), (5, 5), false, &c), "legacy 100%");
+        assert!(!should_revoke((0, 0), (5, 3), false, &c), "legacy 60%");
     }
 
     #[test]

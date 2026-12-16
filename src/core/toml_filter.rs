@@ -100,6 +100,12 @@ struct TomlFilterDef {
     strip_lines_matching: Vec<String>,
     #[serde(default)]
     keep_lines_matching: Vec<String>,
+    /// Lines matching these patterns that a head/tail/max_lines cut would
+    /// drop are rescued and appended in a marked section, so truncation never
+    /// hides an error from the reader. Position is not preserved — the
+    /// section says so.
+    #[serde(default)]
+    preserve_lines_matching: Vec<String>,
     truncate_lines_at: Option<usize>,
     head_lines: Option<usize>,
     tail_lines: Option<usize>,
@@ -147,6 +153,7 @@ pub struct CompiledFilter {
     replace: Vec<CompiledReplaceRule>,
     match_output: Vec<CompiledMatchOutputRule>,
     line_filter: LineFilter,
+    preserve: Option<RegexSet>,
     truncate_lines_at: Option<usize>,
     head_lines: Option<usize>,
     tail_lines: Option<usize>,
@@ -393,6 +400,15 @@ fn compile_filter(name: String, def: TomlFilterDef) -> Result<CompiledFilter, St
         LineFilter::None
     };
 
+    let preserve = if def.preserve_lines_matching.is_empty() {
+        None
+    } else {
+        Some(
+            RegexSet::new(&def.preserve_lines_matching)
+                .map_err(|e| format!("invalid preserve_lines_matching regex: {}", e))?,
+        )
+    };
+
     Ok(CompiledFilter {
         name,
         description: def.description,
@@ -401,6 +417,7 @@ fn compile_filter(name: String, def: TomlFilterDef) -> Result<CompiledFilter, St
         replace,
         match_output,
         line_filter,
+        preserve,
         truncate_lines_at: def.truncate_lines_at,
         head_lines: def.head_lines,
         tail_lines: def.tail_lines,
@@ -690,7 +707,11 @@ pub fn apply_filter_with_info(filter: &CompiledFilter, stdout: &str) -> (String,
     let snapshot_for_tail = !intra_line_loss
         && filter.tail_lines.is_none()
         && (filter.head_lines.is_some() || filter.max_lines.is_some());
-    let pre_cut = snapshot_for_tail.then(|| lines.clone());
+    let snapshot_for_preserve = filter.preserve.is_some()
+        && (filter.head_lines.is_some()
+            || filter.tail_lines.is_some()
+            || filter.max_lines.is_some());
+    let pre_cut = (snapshot_for_tail || snapshot_for_preserve).then(|| lines.clone());
 
     // 6. head + tail
     let total = lines.len();
@@ -730,15 +751,49 @@ pub fn apply_filter_with_info(filter: &CompiledFilter, stdout: &str) -> (String,
         max_cut = Some(max);
     }
 
+    // 7.5 preserve_lines_matching — rescue lines the cuts dropped. Multiset
+    // difference: a line kept N times does not cover N identical dropped
+    // copies. Rescued lines are appended in original relative order under a
+    // marker; their position is NOT preserved.
+    let mut preserved: Vec<String> = Vec::new();
+    if let (Some(set), Some(snapshot)) = (&filter.preserve, &pre_cut) {
+        let mut kept: Vec<&str> = lines.iter().map(String::as_str).collect();
+        for dropped in snapshot {
+            if let Some(pos) = kept.iter().position(|k| *k == dropped) {
+                kept.remove(pos); // accounted for — this copy survived
+                continue;
+            }
+            if set.is_match(dropped) {
+                preserved.push(dropped.clone());
+            }
+        }
+    }
+
     // 8. on_empty
-    let result = lines.join("\n");
+    let mut result = lines.join("\n");
+    if !preserved.is_empty() {
+        if !result.is_empty() {
+            result.push('\n');
+        }
+        result.push_str(&format!(
+            "[rtk: {} line(s) preserved from omitted output — shown out of position]",
+            preserved.len()
+        ));
+        for line in &preserved {
+            result.push('\n');
+            result.push_str(line);
+        }
+    }
+    let result = result;
     if result.trim().is_empty()
         && let Some(ref msg) = filter.on_empty
     {
         return (msg.clone(), Lossiness::None);
     }
 
-    let loss = if let Some(snapshot) = pre_cut {
+    let loss = if !preserved.is_empty() {
+        Lossiness::Whole
+    } else if let Some(snapshot) = pre_cut.filter(|_| snapshot_for_tail) {
         match (head_cut, max_cut) {
             (Some(_), Some(_)) => Lossiness::Whole,
             (Some(head), None) => Lossiness::Tail {
@@ -1784,6 +1839,66 @@ make[1]: Leaving directory '/home/user/project/docs'
     }
 
     // --- Edge cases ---
+
+    #[test]
+    fn test_preserve_rescues_error_lines_from_head_tail_cut() {
+        let f = first_filter(
+            r#"
+schema_version = 1
+[filters.f]
+match_command = "^cmd"
+head_lines = 2
+tail_lines = 1
+preserve_lines_matching = ["(?i)error"]
+"#,
+        );
+        let input = "ok1\nok2\nbuild failed\nERROR: boom\nnoise\noklast";
+        let out = apply_filter(&f, input);
+        // head 2 + marker + tail 1, then the rescued error lines appended last
+        assert!(out.starts_with("ok1\nok2"), "{out}");
+        assert!(out.contains("oklast"), "tail kept: {out}");
+        assert!(out.contains("preserved from omitted output"), "{out}");
+        assert!(
+            out.ends_with("ERROR: boom"),
+            "rescued lines come last: {out}"
+        );
+        assert!(
+            !out.contains("build failed"),
+            "non-matching line stays dropped: {out}"
+        );
+    }
+
+    #[test]
+    fn test_preserve_no_cut_no_rescue() {
+        let f = first_filter(
+            r#"
+schema_version = 1
+[filters.f]
+match_command = "^cmd"
+head_lines = 10
+preserve_lines_matching = ["(?i)error"]
+"#,
+        );
+        let out = apply_filter(&f, "error here\nshort");
+        assert_eq!(out, "error here\nshort", "nothing cut → nothing rescued");
+    }
+
+    #[test]
+    fn test_preserve_duplicate_lines_rescued_per_copy() {
+        let f = first_filter(
+            r#"
+schema_version = 1
+[filters.f]
+match_command = "^cmd"
+head_lines = 1
+preserve_lines_matching = ["error"]
+"#,
+        );
+        // same error line twice in the dropped region, once kept in head
+        let input = "error first\nmid\nerror dup\nerror dup";
+        let out = apply_filter(&f, input);
+        assert_eq!(out.matches("error dup").count(), 2, "{out}");
+    }
 
     #[test]
     fn test_empty_input() {

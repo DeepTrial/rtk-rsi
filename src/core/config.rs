@@ -198,6 +198,9 @@ fn default_evolve_revoke_error_rate() -> f64 {
 fn default_evolve_revoke_min_errors() -> u32 {
     3
 }
+fn default_evolve_revoke_error_margin() -> f64 {
+    0.2
+}
 
 /// Auto-evolution: `rtk evolve` periodically re-analyzes command history and
 /// writes conservative filters for frequently used commands that no built-in
@@ -234,6 +237,13 @@ pub struct EvolveConfig {
     /// revoking on a single unlucky run).
     #[serde(default = "default_evolve_revoke_min_errors")]
     pub revoke_min_errors: u32,
+    /// …and the post-learning error rate exceeds the pre-learning rate by at
+    /// least this margin. Guards attribution: a command that already errored
+    /// 80% of the time before its filter existed is flaky, not broken by the
+    /// filter (a truncation filter cannot change the command's exit code), so
+    /// it keeps its filter.
+    #[serde(default = "default_evolve_revoke_error_margin")]
+    pub revoke_error_margin: f64,
 }
 
 impl Default for EvolveConfig {
@@ -248,6 +258,7 @@ impl Default for EvolveConfig {
             max_lines: default_evolve_max_lines(),
             revoke_error_rate: default_evolve_revoke_error_rate(),
             revoke_min_errors: default_evolve_revoke_min_errors(),
+            revoke_error_margin: default_evolve_revoke_error_margin(),
         }
     }
 }

@@ -58,21 +58,33 @@ max_lines = 100
 
 ## Error-driven regression (negative feedback)
 
-Learning is only half of evolving. Every run also checks the filters it
-already shipped: per learned base command, sightings and tool_result errors
-are tallied straight from session history (the discover report cannot answer
-this — once covered, a command leaves its `unsupported` list, so evolve
-re-scans the sessions itself).
+Learning is only half of evolving. Every run also audits the filters it
+already shipped — **with attribution**, because a truncation filter cannot
+change its command's exit code: a command that errored 80% of the time
+*before* its filter existed is flaky, not broken by the filter, and revoking
+it would only lose coverage for nothing.
 
-A learned filter is **revoked and tombstoned** when its command errored in
-at least `evolve.revoke_error_rate` (default 50%) of sightings AND at least
-`evolve.revoke_min_errors` (default 3) times within the window. Revocation writes a tombstone so the next cycle does not simply
-re-learn the same filter — that would flap. `rtk evolve --relearn <name>`
-clears a tombstone; `--forget` now tombstones too (manual forget is a
-"never learn this" statement), and `--tombstones` lists them.
+So evolve splits each learned base's sightings at the filter's learned-at
+timestamp (transcript lines carry RFC3339 timestamps) into pre/post error
+rates, and revokes only a genuine regression:
 
-Every learn / revoke / forget / relearn lands in `evolve.log` with the
-reason and the error counts.
+- post-learning error rate ≥ `evolve.revoke_error_rate` (default 50%), and
+- post-learning errors ≥ `evolve.revoke_min_errors` (default 3), and
+- post rate ≥ pre rate + `evolve.revoke_error_margin` (default 0.2).
+
+(Legacy filters without a learned-at timestamp get the stricter absolute
+bar of 80% post-learning errors.) Revocation tombstones the base so the next
+cycle does not immediately re-learn it — that would flap. `--relearn` clears
+a tombstone; `--forget` tombstones too ("never learn this");
+`--tombstones` lists them. Every transition lands in `evolve.log`.
+
+Complementary shape fix: learned filters carry
+`preserve_lines_matching = ["(?i)(error|failed|panic|exception|fatal)"]`, a
+TOML-engine stage that rescues error-looking lines a head/tail cut would
+drop and appends them under a marked "out of position" section — the one
+mechanism by which truncation could actually hide a failure. Note:
+`preserve_lines_matching` is a newer-engine field; an older rtk binary
+reading this file will skip it with a parse warning.
 
 ## Guards
 
@@ -98,8 +110,9 @@ since_days = 30       # history window analyzed
 head_lines = 50       # learned-filter output shape
 tail_lines = 20
 max_lines = 100
-revoke_error_rate = 0.5   # revoke a learned filter erroring this often…
-revoke_min_errors = 3     # …with at least this many erroring sightings
+revoke_error_rate = 0.5    # revoke when post-learning errors reach this rate…
+revoke_min_errors = 3      # …with at least this many erroring sightings…
+revoke_error_margin = 0.2  # …and at least this far above the pre-learning rate
 ```
 
 ## CLI

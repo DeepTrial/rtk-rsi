@@ -27,6 +27,12 @@ pub struct ExtractedCommand {
     /// Chronological sequence index within the session
     #[allow(dead_code)]
     pub sequence_index: usize,
+    /// Entry timestamp (epoch seconds) when the transcript provides one —
+    /// Claude Code writes a top-level RFC3339 `timestamp` per line. `rtk
+    /// evolve` splits error stats at a filter's learned-at time with this;
+    /// `None` entries count as "before" (conservative: they cannot prove a
+    /// post-learning regression).
+    pub timestamp: Option<i64>,
 }
 
 /// Trait for session providers (Claude Code, OpenCode, etc.).
@@ -200,7 +206,7 @@ impl SessionProvider for ClaudeProvider {
 
         // First pass: collect all tool_use Bash commands with their IDs and sequence
         // Second pass (same loop): collect tool_result output lengths, content, and error status
-        let mut pending_tool_uses: Vec<(String, String, usize)> = Vec::new(); // (tool_use_id, command, sequence)
+        let mut pending_tool_uses: Vec<(String, String, usize, Option<i64>)> = Vec::new(); // (tool_use_id, command, sequence, timestamp)
         let mut tool_results: HashMap<String, (usize, String, bool)> = HashMap::new(); // (len, content, is_error)
         let mut commands = Vec::new();
         let mut sequence_counter = 0;
@@ -237,10 +243,16 @@ impl SessionProvider for ClaudeProvider {
                                     block.pointer("/input/command").and_then(|c| c.as_str()),
                                 )
                             {
+                                let ts = entry
+                                    .get("timestamp")
+                                    .and_then(|t| t.as_str())
+                                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                                    .map(|d| d.timestamp());
                                 pending_tool_uses.push((
                                     id.to_string(),
                                     cmd.to_string(),
                                     sequence_counter,
+                                    ts,
                                 ));
                                 sequence_counter += 1;
                             }
@@ -282,7 +294,7 @@ impl SessionProvider for ClaudeProvider {
         }
 
         // Match tool_uses with their results
-        for (tool_id, command, sequence_index) in pending_tool_uses {
+        for (tool_id, command, sequence_index, timestamp) in pending_tool_uses {
             let (output_len, output_content, is_error) = tool_results
                 .get(&tool_id)
                 .map(|(len, content, err)| (Some(*len), Some(content.clone()), *err))
@@ -296,6 +308,7 @@ impl SessionProvider for ClaudeProvider {
                 output_content,
                 is_error,
                 sequence_index,
+                timestamp,
             });
         }
 
