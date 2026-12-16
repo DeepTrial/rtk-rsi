@@ -209,6 +209,14 @@ pub fn gated_filter_paths_labeled() -> Vec<(&'static str, PathBuf)> {
     let mut paths = vec![("project", user_dirs::in_working_dir(".rtk/filters.toml"))];
     if let Some(dir) = user_dirs::config() {
         paths.push(("global", dir.join(crate::core::constants::FILTERS_TOML)));
+        // rtk-owned file written by `rtk evolve`. It goes through the same
+        // trust gate as the user's own file: evolve re-trusts it after every
+        // write, and a hand edit silently disables it until the next run —
+        // the same "content changed since trusted" semantics as `filters.toml`.
+        paths.push((
+            "evolved",
+            dir.join(crate::core::constants::EVOLVED_FILTERS_TOML),
+        ));
     }
     paths
 }
@@ -557,9 +565,13 @@ mod tests {
         let paths = gated_filter_paths();
         assert_eq!(paths[0], user_dirs::in_working_dir(".rtk/filters.toml"));
         if user_dirs::config().is_some() {
-            assert_eq!(paths.len(), 2);
+            assert_eq!(paths.len(), 3);
             assert!(paths[1].ends_with("filters.toml"));
             assert!(paths[1].is_absolute());
+            // rtk-owned, written by `rtk evolve`; same trust gate as the
+            // user's own filters.toml.
+            assert!(paths[2].ends_with("evolved-filters.toml"));
+            assert!(paths[2].is_absolute());
         }
     }
 

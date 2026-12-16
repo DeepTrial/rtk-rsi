@@ -2,6 +2,7 @@ mod analytics;
 mod cmds;
 mod core;
 mod discover;
+mod evolve;
 #[cfg(feature = "example-plugins")]
 mod example_plugins;
 mod hooks;
@@ -802,6 +803,31 @@ enum Commands {
         /// Minimum occurrences to include in report
         #[arg(long, default_value = "1")]
         min_occurrences: usize,
+    },
+
+    /// Auto-evolution: learn filters for frequently used commands no rule
+    /// covers, so the hook starts filtering them. Runs automatically every
+    /// `evolve.interval_hours` when enabled in config.toml; this subcommand
+    /// runs a cycle by hand or manages the learned set.
+    Evolve {
+        /// Print what would be learned without writing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// List currently learned filters
+        #[arg(long)]
+        list: bool,
+        /// Remove a learned filter by name or base command
+        #[arg(long)]
+        forget: Option<String>,
+        /// Suppress output (used by the interval trigger)
+        #[arg(long)]
+        quiet: bool,
+        /// Scan window in days (default: evolve.since_days in config.toml)
+        #[arg(long)]
+        since_days: Option<u64>,
+        /// Minimum sightings before a command is learned (default: evolve.min_count)
+        #[arg(long)]
+        min_count: Option<u32>,
     },
 
     /// Execute argv directly, or a command string through an explicit shell
@@ -1909,6 +1935,9 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
     // Fallbacks execute tools too, including TOML filters and typed commands
     // whose native arguments clap rejects. Keep meta diagnostics above the gate.
     hooks::integrity::runtime_check()?;
+    // Fallback execution is real usage too — evolved TOML filters are applied
+    // on this path, so it may trigger the next evolution cycle.
+    evolve::maybe_trigger();
 
     // Dynamic task subcommands: `rtk bulk-read ...` resolves from
     // the active pipeline before anything falls back to raw execution.
@@ -2551,6 +2580,10 @@ fn run_cli() -> Result<i32> {
     // because they don't go through the hook pipeline.
     if is_operational_command(&cli.command) {
         hooks::integrity::runtime_check()?;
+        // Auto-evolution trigger, only on real filter invocations: meta
+        // commands (init --dry-run, rewrite, verify, …) must stay free of
+        // side effects, and a background evolve run creates files.
+        evolve::maybe_trigger();
     }
 
     let code = match cli.command {
@@ -3511,6 +3544,25 @@ fn run_cli() -> Result<i32> {
                 write_rules,
                 min_confidence,
                 min_occurrences,
+            )?;
+            0
+        }
+
+        Commands::Evolve {
+            dry_run,
+            list,
+            forget,
+            quiet,
+            since_days,
+            min_count,
+        } => {
+            evolve::run(
+                quiet,
+                dry_run,
+                list,
+                forget.as_deref(),
+                since_days,
+                min_count,
             )?;
             0
         }

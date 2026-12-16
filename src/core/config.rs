@@ -28,6 +28,8 @@ pub struct Config {
     #[serde(default)]
     pub hooks: HooksConfig,
     #[serde(default)]
+    pub evolve: EvolveConfig,
+    #[serde(default)]
     pub limits: LimitsConfig,
     #[serde(default)]
     pub awareness: AwarenessConfig,
@@ -163,6 +165,42 @@ pub struct HooksConfig {
     /// an explicit ask. See `src/hooks/README.md`.
     #[serde(default)]
     pub wrap_fish_scripts: bool,
+}
+
+/// Auto-evolution: `rtk evolve` periodically re-analyzes command history and
+/// writes conservative filters for frequently used commands that no built-in
+/// rule covers, so the user's rtk covers more of their own workflow over time.
+/// See `src/evolve/README.md`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EvolveConfig {
+    /// Master switch for the interval trigger. `rtk evolve` can always be run
+    /// by hand regardless of this setting.
+    pub enabled: bool,
+    /// Minimum hours between automatic evolution runs.
+    pub interval_hours: u64,
+    /// An unhandled base command must be seen at least this many times in the
+    /// analysis window before a filter is learned for it.
+    pub min_count: u32,
+    /// Analysis window (days of session history to scan).
+    pub since_days: u64,
+    /// Conservative output shape of every learned filter.
+    pub head_lines: usize,
+    pub tail_lines: usize,
+    pub max_lines: usize,
+}
+
+impl Default for EvolveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_hours: 24,
+            min_count: 3,
+            since_days: 30,
+            head_lines: 50,
+            tail_lines: 20,
+            max_lines: 100,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

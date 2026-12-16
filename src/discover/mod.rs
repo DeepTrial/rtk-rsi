@@ -4,7 +4,7 @@ pub mod fish_script;
 pub mod lexer;
 pub mod provider;
 pub mod registry;
-mod report;
+pub(crate) mod report;
 pub mod rules;
 pub(crate) mod shell_wrapper;
 
@@ -332,6 +332,25 @@ pub fn run(
     format: &str,
     verbose: u8,
 ) -> Result<()> {
+    let report = build_report(project, all, since_days, verbose)?;
+
+    match format {
+        "json" => println!("{}", report::format_json(&report)),
+        _ => print!("{}", report::format_text(&report, limit, verbose > 0)),
+    }
+
+    Ok(())
+}
+
+/// Build the discover report without rendering it — the programmatic entry
+/// point for `rtk evolve`, which mines the unsupported-command data for
+/// filter candidates. Same scan, same numbers as `rtk discover`.
+pub fn build_report(
+    project: Option<&str>,
+    all: bool,
+    since_days: u64,
+    verbose: u8,
+) -> Result<DiscoverReport> {
     let provider = ClaudeProvider;
 
     // Determine project filter
@@ -671,12 +690,7 @@ pub fn run(
         agent_status: report::AgentIntegrationStatus::detect(),
     };
 
-    match format {
-        "json" => println!("{}", report::format_json(&report)),
-        _ => print!("{}", report::format_text(&report, limit, verbose > 0)),
-    }
-
-    Ok(())
+    Ok(report)
 }
 
 /// Extract the subcommand from a command string (second word).

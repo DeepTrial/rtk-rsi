@@ -3,6 +3,14 @@ pub const HISTORY_DB: &str = "history.db";
 pub const RECALL_DB: &str = "recall.db";
 pub const CONFIG_TOML: &str = "config.toml";
 pub const FILTERS_TOML: &str = "filters.toml";
+/// rtk-owned filter file written by `rtk evolve` — auto-learned filters for
+/// frequently used commands that no built-in rule covers. Kept separate from
+/// `filters.toml` so the user's hand-edited file is never touched.
+pub const EVOLVED_FILTERS_TOML: &str = "evolved-filters.toml";
+/// `rtk evolve` bookkeeping: last-run timestamp for the interval trigger.
+pub const EVOLVE_STATE_JSON: &str = "evolve-state.json";
+/// `rtk evolve` append-only audit log of learned/forgotten filters.
+pub const EVOLVE_LOG: &str = "evolve.log";
 pub const PIPELINE_TOML: &str = "pipeline.toml";
 pub const TRUSTED_FILTERS_JSON: &str = "trusted_filters.json";
 pub const DEFAULT_HISTORY_DAYS: i64 = 90;
@@ -27,6 +35,7 @@ pub const RTK_META_COMMANDS: &[&str] = &[
     "trust",
     "untrust",
     "session",
+    "evolve",
     "rewrite",
     "telemetry",
     "smart",
