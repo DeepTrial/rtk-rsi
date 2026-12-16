@@ -826,6 +826,10 @@ enum Commands {
         /// List tombstoned commands (forgotten or error-revoked)
         #[arg(long)]
         tombstones: bool,
+        /// Print a repair brief: hand an auto-learned filter to the agent for
+        /// a semantic replacement (write to .rtk/filters.toml, verify, trust)
+        #[arg(long)]
+        repair: Option<String>,
         /// Suppress output (used by the interval trigger)
         #[arg(long)]
         quiet: bool,
@@ -2052,6 +2056,15 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
                 };
 
                 // Never emit an unrecoverable truncation marker: fall back to full raw.
+                // An evolved (auto-learned) filter is generic by construction; when it
+                // cut output, tell the agent how to get a semantic replacement written.
+                let hint = match (&hint, filter.name.starts_with("evolved-")) {
+                    (Some(h), true) => Some(format!(
+                        "{h} · filter '{}' is auto-learned and generic — a better one: `rtk evolve --repair {}`",
+                        filter.name, filter.name
+                    )),
+                    (h, _) => h.clone(),
+                };
                 let shown = if lossy && hint.is_none() {
                     core::runner::emit_guarded(&combined_raw, None, &combined_raw)
                 } else {
@@ -3561,6 +3574,7 @@ fn run_cli() -> Result<i32> {
             forget,
             relearn,
             tombstones,
+            repair,
             quiet,
             since_days,
             min_count,
@@ -3572,6 +3586,7 @@ fn run_cli() -> Result<i32> {
                 forget: forget.as_deref(),
                 relearn: relearn.as_deref(),
                 tombstones,
+                repair: repair.as_deref(),
                 since_days,
                 min_count,
             })?;

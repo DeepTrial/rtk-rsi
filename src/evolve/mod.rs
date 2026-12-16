@@ -1010,8 +1010,70 @@ pub struct EvolveOpts<'a> {
     pub forget: Option<&'a str>,
     pub relearn: Option<&'a str>,
     pub tombstones: bool,
+    pub repair: Option<&'a str>,
     pub since_days: Option<u64>,
     pub min_count: Option<u32>,
+}
+
+/// Print a repair brief for an evolved filter — the handoff to the agent
+/// (Claude Code, Codex, …) that actually understands the tool's output.
+/// rtk's learned filters are generic truncation by construction; the agent
+/// watching the output can write a semantic replacement. The brief keeps the
+/// security model intact: the replacement lands in a filter file that stays
+/// inert until `rtk trust`.
+fn repair_brief(name_or_base: &str) -> Result<()> {
+    let name = resolve_filter_name(name_or_base);
+    let blocks = read_blocks();
+    let Some((_, block)) = blocks.iter().find(|(n, _)| n == &name) else {
+        println!("No evolved filter named `{name}`. Try `rtk evolve --list`.");
+        return Ok(());
+    };
+    let pattern = block
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("match_command").map(str::to_string))
+        .unwrap_or_default();
+    let pattern = pattern
+        .trim()
+        .trim_start_matches('=')
+        .trim()
+        .trim_matches(|c| c == '\'' || c == '"');
+
+    let brief = format!(
+        r#"rtk evolve — repair brief for `{name}`
+======================================
+
+Current auto-learned filter (generic truncation, no knowledge of the tool's
+output structure):
+
+{block}
+
+To replace it with a semantic filter, write this into `.rtk/filters.toml`
+(project) or `~/.config/rtk/filters.toml` (global):
+
+  schema_version = 1
+  [filters.{name}]
+  match_command = '{pattern}'
+  strip_ansi = true
+  # strip_lines_matching = ["noise-pattern-1", "noise-pattern-2"]   <- the part only you can know
+  # match_output = [{{ pattern = "Build Succeeded", message = "ok" }}]
+  head_lines = 50
+  tail_lines = 20
+
+Then:
+  1. `rtk verify`            — run the filter's inline tests / check it parses
+  2. `rtk trust <path>`      — the trust gate keeps agent-written filters inert
+                               until a human approves them
+  3. `rtk evolve --forget {name}`  — retire the generic filter (yours shadows it
+                               once trusted; forgetting also tombstones it)
+
+Useful fields: strip_lines_matching, keep_lines_matching, replace (regex
+substitutions), match_output (short-circuit messages, with `unless` guards),
+truncate_lines_at, head_lines, tail_lines, max_lines, on_empty, filter_stderr,
+preserve_lines_matching (lines that must survive truncation).
+Full schema: src/core/toml_filter.rs."#
+    );
+    println!("{brief}");
+    Ok(())
 }
 
 /// CLI entry point.
@@ -1023,9 +1085,13 @@ pub fn run(opts: EvolveOpts<'_>) -> Result<()> {
         forget,
         relearn,
         tombstones,
+        repair,
         since_days,
         min_count,
     } = opts;
+    if let Some(target) = repair {
+        return repair_brief(target);
+    }
     if let Some(target) = forget {
         match self::forget(target)? {
             true => println!(
