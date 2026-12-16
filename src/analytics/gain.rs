@@ -838,6 +838,7 @@ pub fn run(
         );
         print_efficiency_meter(summary.avg_savings_pct);
         print_oversized_excluded(summary.oversized_excluded);
+        print_evolved_gain(&tracker);
         for gap in crate::hooks::init::claude_hook_gaps() {
             print_kpi(
                 "Hook needed",
@@ -1396,6 +1397,32 @@ fn styled(text: &str, strong: bool) -> String {
 
 /// Print a key-value pair in KPI layout. // added
 const PANEL_RULES: usize = 5;
+
+/// Savings attributable to auto-learned (`rtk evolve`) filters, when any.
+fn print_evolved_gain(tracker: &crate::core::tracking::Tracker) {
+    let Ok(gain) = tracker.evolved_gain(30) else {
+        return;
+    };
+    if gain.commands == 0 {
+        return;
+    }
+    print_kpi(
+        "Evolved filters",
+        format!(
+            "{} commands → {} saved (30d)",
+            gain.commands,
+            format_tokens(gain.saved.max(0) as usize)
+        ),
+    );
+    for (name, n, s) in gain.by_filter.iter().take(3) {
+        println!(
+            "                   {} {}x → {}",
+            name,
+            n,
+            format_tokens((*s).max(0) as usize)
+        );
+    }
+}
 
 fn print_kpi(label: &str, value: String) {
     println!("{:<18} {}", format!("{label}:"), value);

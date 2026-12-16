@@ -274,6 +274,24 @@ fn now_epoch() -> u64 {
 pub struct Tombstone {
     pub at: u64,
     pub reason: String,
+    /// Error-revoked filters cool down instead of disappearing forever:
+    /// after this many days the base becomes learnable again (a broken CI
+    /// week should not cost coverage permanently). Each re-revocation doubles
+    /// the cooldown, capped at 30 days. `None` (manual forgets) is permanent
+    /// until `--relearn`.
+    #[serde(default)]
+    pub retry_after_days: Option<u64>,
+}
+
+const FIRST_COOLDOWN_DAYS: u64 = 3;
+const MAX_COOLDOWN_DAYS: u64 = 30;
+
+/// Whether this tombstone currently blocks learning.
+fn tombstone_active(t: &Tombstone, now: u64) -> bool {
+    match t.retry_after_days {
+        None => true, // manual forget: permanent
+        Some(days) => now < t.at + days * 86400,
+    }
 }
 
 /// Bookkeeping for one learned filter.
@@ -588,9 +606,13 @@ fn select_candidates(
         if existing.iter().any(|b| b == &entry.base_command) {
             continue;
         }
-        // Tombstoned (manually forgotten or error-revoked) — stays out until
-        // `rtk evolve --relearn` clears it.
-        if tombstones.contains_key(&filter_name(&entry.base_command)) {
+        // Tombstoned (manually forgotten = permanent; error-revoked = until
+        // its cooldown expires). `--relearn` clears either immediately.
+        let now = now_epoch();
+        if tombstones
+            .get(&filter_name(&entry.base_command))
+            .is_some_and(|t| tombstone_active(t, now))
+        {
             continue;
         }
         out.push(UnsupportedEntry {
@@ -718,12 +740,19 @@ pub fn run_evolve(
         let names: Vec<String> = revoked.iter().map(|(b, _, _)| filter_name(b)).collect();
         remove_filter_blocks(&names)?;
         for (base, errors, count) in &revoked {
-            state.learned.remove(&filter_name(base));
+            let name = filter_name(base);
+            state.learned.remove(&name);
+            // Cooldown doubles on each re-revocation (3d → 6d → … ≤ 30d).
+            let prev = state.tombstones.get(&name).and_then(|t| t.retry_after_days);
+            let cooldown = prev
+                .map(|d| (d * 2).min(MAX_COOLDOWN_DAYS))
+                .unwrap_or(FIRST_COOLDOWN_DAYS);
             state.tombstones.insert(
-                filter_name(base),
+                name,
                 Tombstone {
                     at: now_epoch(),
                     reason: "errors".to_string(),
+                    retry_after_days: Some(cooldown),
                 },
             );
             append_log(&format!(
@@ -812,6 +841,7 @@ pub fn forget(name_or_base: &str) -> Result<bool> {
         Tombstone {
             at: now_epoch(),
             reason: "manual".to_string(),
+            retry_after_days: None,
         },
     );
     write_state(&state);
@@ -839,12 +869,12 @@ pub fn relearn(name_or_base: &str) -> Result<bool> {
     Ok(cleared)
 }
 
-/// Current tombstones: (base, reason, at).
-pub fn list_tombstones() -> Vec<(String, String, u64)> {
+/// Current tombstones: (name, reason, at, retry_after_days).
+pub fn list_tombstones() -> Vec<(String, String, u64, Option<u64>)> {
     read_state()
         .tombstones
         .into_iter()
-        .map(|(b, t)| (b, t.reason, t.at))
+        .map(|(b, t)| (b, t.reason, t.at, t.retry_after_days))
         .collect()
 }
 
@@ -897,9 +927,20 @@ pub fn run(opts: EvolveOpts<'_>) -> Result<()> {
         if ts.is_empty() {
             println!("No tombstones — every seen command is eligible for learning.");
         } else {
-            println!("Tombstoned (never re-learned unless --relearn):");
-            for (name, reason, at) in ts {
-                println!("  {name:<32} {reason:<8} at {at}");
+            println!("Tombstoned (cleared by --relearn):");
+            let now = now_epoch();
+            for (name, reason, at, retry) in ts {
+                let detail = match retry {
+                    None => "permanent (manual)".to_string(),
+                    Some(days) if now >= at + days * 86400 => {
+                        "cooldown expired — learnable again".to_string()
+                    }
+                    Some(days) => {
+                        let left = (at + days * 86400 - now) / 3600;
+                        format!("cooldown {days}d ({left}h left)")
+                    }
+                };
+                println!("  {name:<32} {reason:<8} {detail}");
             }
         }
         return Ok(());
@@ -1125,6 +1166,7 @@ mod tests {
             Tombstone {
                 at: 1,
                 reason: "manual".into(),
+                retry_after_days: None,
             },
         );
         let report = crate::discover::report::DiscoverReport {
@@ -1160,6 +1202,31 @@ mod tests {
     }
 
     #[test]
+    fn tombstone_cooldown_semantics() {
+        let now = now_epoch();
+        let manual = Tombstone {
+            at: now - 1000 * 86400, // ancient
+            reason: "manual".into(),
+            retry_after_days: None,
+        };
+        assert!(tombstone_active(&manual, now), "manual forget is permanent");
+
+        let cooling = Tombstone {
+            at: now - 86400, // revoked 1d ago, 3d cooldown
+            reason: "errors".into(),
+            retry_after_days: Some(3),
+        };
+        assert!(tombstone_active(&cooling, now), "inside cooldown");
+
+        let expired = Tombstone {
+            at: now - 4 * 86400, // revoked 4d ago, 3d cooldown
+            reason: "errors".into(),
+            retry_after_days: Some(3),
+        };
+        assert!(!tombstone_active(&expired, now), "cooldown expired");
+    }
+
+    #[test]
     fn state_roundtrips_and_migrates_plain_epoch() {
         // JSON round-trip
         let mut state = EvolveState {
@@ -1171,6 +1238,7 @@ mod tests {
             Tombstone {
                 at: 7,
                 reason: "errors".into(),
+                retry_after_days: Some(3),
             },
         );
         let json = serde_json::to_string(&state).unwrap();

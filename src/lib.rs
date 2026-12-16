@@ -2058,7 +2058,7 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
                     core::runner::emit_guarded(&filtered, hint.as_deref(), &combined_raw)
                 };
 
-                timer.track(
+                timer.with_filter(&filter.name).track(
                     &tracked_command,
                     &format!("rtk:toml {}", tracked_command),
                     &combined_raw,

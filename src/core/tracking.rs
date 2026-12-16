@@ -522,6 +522,9 @@ enum SchemaVersion {
     InitialRecheck = 3,
     /// Invocation IDs on command rows and measured recall output.
     RecallAccounting = 4,
+    /// `commands.filter_name`: which TOML filter produced the output
+    /// (`evolved-*` rows feed `rtk gain`'s auto-evolution attribution).
+    CommandsFilterName = 5,
     // New schema changes go directly above this line.
     Next,
 }
@@ -552,6 +555,10 @@ const MIGRATIONS: &[(SchemaVersion, Migration)] = &[
     (SchemaVersion::EngineTables, migrate_engine_tables),
     (SchemaVersion::InitialRecheck, migrate_initial),
     (SchemaVersion::RecallAccounting, migrate_recall_accounting),
+    (
+        SchemaVersion::CommandsFilterName,
+        migrate_commands_filter_name,
+    ),
 ];
 
 const _: () = {
@@ -662,6 +669,15 @@ fn migrate_initial(conn: &Connection) -> Result<()> {
 
     Ok(())
 }
+
+/// `commands.filter_name`: which TOML filter produced the output
+/// (empty for Rust-module commands). Powers `rtk gain`'s evolved-filter
+/// attribution.
+fn migrate_commands_filter_name(conn: &Connection) -> Result<()> {
+    db::add_column_if_missing(conn, "commands", "filter_name", "TEXT DEFAULT ''")?;
+    Ok(())
+}
+
 
 fn migrate_engine_tables(conn: &Connection) -> Result<()> {
     conn.execute(
@@ -995,11 +1011,65 @@ impl Tracker {
             0.0
         };
 
+        self.record_inner(
+            original_cmd,
+            rtk_cmd,
+            input_tokens,
+            output_tokens,
+            exec_time_ms,
+            "",
+            saved,
+            pct,
+        )
+    }
+
+    /// Like [`record`](Self::record), additionally attributing the row to the
+    /// named filter (e.g. `evolved-jj-status`) so `rtk gain` can separate
+    /// savings from auto-learned filters.
+    pub fn record_with_filter(
+        &self,
+        original_cmd: &str,
+        rtk_cmd: &str,
+        input_tokens: usize,
+        output_tokens: usize,
+        exec_time_ms: u64,
+        filter_name: &str,
+    ) -> Result<()> {
+        let saved = input_tokens as i64 - output_tokens as i64;
+        let pct = if input_tokens > 0 {
+            (saved as f64 / input_tokens as f64) * 100.0
+        } else {
+            0.0
+        };
+        self.record_inner(
+            original_cmd,
+            rtk_cmd,
+            input_tokens,
+            output_tokens,
+            exec_time_ms,
+            filter_name,
+            saved,
+            pct,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_inner(
+        &self,
+        original_cmd: &str,
+        rtk_cmd: &str,
+        input_tokens: usize,
+        output_tokens: usize,
+        exec_time_ms: u64,
+        filter_name: &str,
+        saved: i64,
+        pct: f64,
+    ) -> Result<()> {
         let project_path = current_project_path_string(); // added: record cwd
 
         self.conn.execute(
-            "INSERT INTO commands (timestamp, original_cmd, rtk_cmd, project_path, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, invocation_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO commands (timestamp, original_cmd, rtk_cmd, project_path, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, invocation_id, filter_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 Utc::now().to_rfc3339(),
                 original_cmd,
@@ -1011,12 +1081,42 @@ impl Tracker {
                 pct,
                 exec_time_ms as i64,
                 super::invocation::current(),
+                filter_name,
             ],
         )
         .inspect_err(|e| warn_if_missing_table("record", e))?;
 
         self.cleanup_old()?;
         Ok(())
+    }
+
+    /// Savings attributed to auto-learned (`evolved-*`) filters over the last
+    /// `days`: (executions, tokens saved, per-filter breakdown).
+    pub fn evolved_gain(&self, days: u32) -> Result<EvolvedGain> {
+        let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
+        let mut stmt = self.conn.prepare(
+            "SELECT filter_name, COUNT(*), SUM(MAX(saved_tokens, 0))
+             FROM commands
+             WHERE filter_name LIKE 'evolved-%' AND timestamp >= ?1
+             GROUP BY filter_name
+             ORDER BY 3 DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![cutoff], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let commands = rows.iter().map(|r| r.1).sum();
+        let saved = rows.iter().map(|r| r.2).sum();
+        Ok(EvolvedGain {
+            commands,
+            saved,
+            by_filter: rows,
+        })
     }
 
     #[cfg(feature = "engine")]
@@ -2381,8 +2481,20 @@ pub use rtk_text::{estimate_tokens, estimate_tokens_from_len};
 /// timer.track("ls -la", "rtk ls", &input, &output);
 /// # Ok::<(), anyhow::Error>(())
 /// ```
+/// Savings attributed to auto-learned filters, for `rtk gain`.
+pub struct EvolvedGain {
+    pub commands: i64,
+    pub saved: i64,
+    /// (filter_name, executions, saved) ordered by savings desc.
+    pub by_filter: Vec<(String, i64, i64)>,
+}
+
 pub struct TimedExecution {
     start: Instant,
+    /// The TOML filter that produced the output, when any (e.g.
+    /// `evolved-jj-status`). Recorded on the command row for `rtk gain`
+    /// attribution.
+    filter_name: Option<String>,
 }
 
 impl TimedExecution {
@@ -2404,7 +2516,14 @@ impl TimedExecution {
     pub fn start() -> Self {
         Self {
             start: Instant::now(),
+            filter_name: None,
         }
+    }
+
+    /// Attribute this execution to a named filter (consumed by `track`).
+    pub fn with_filter(mut self, name: &str) -> Self {
+        self.filter_name = Some(name.to_string());
+        self
     }
 
     /// Track the command with elapsed time and token counts.
@@ -2437,13 +2556,23 @@ impl TimedExecution {
         let output_tokens = estimate_tokens(output);
 
         if let Ok(tracker) = Tracker::new() {
-            let _ = tracker.record(
-                original_cmd,
-                rtk_cmd,
-                input_tokens,
-                output_tokens,
-                elapsed_ms,
-            );
+            let _ = match &self.filter_name {
+                Some(name) => tracker.record_with_filter(
+                    original_cmd,
+                    rtk_cmd,
+                    input_tokens,
+                    output_tokens,
+                    elapsed_ms,
+                    name,
+                ),
+                None => tracker.record(
+                    original_cmd,
+                    rtk_cmd,
+                    input_tokens,
+                    output_tokens,
+                    elapsed_ms,
+                ),
+            };
         }
     }
 
@@ -2458,13 +2587,23 @@ impl TimedExecution {
         let output_tokens = estimate_tokens(output);
 
         if let Ok(tracker) = Tracker::new() {
-            let _ = tracker.record(
-                original_cmd,
-                rtk_cmd,
-                input_tokens,
-                output_tokens,
-                elapsed_ms,
-            );
+            let _ = match &self.filter_name {
+                Some(name) => tracker.record_with_filter(
+                    original_cmd,
+                    rtk_cmd,
+                    input_tokens,
+                    output_tokens,
+                    elapsed_ms,
+                    name,
+                ),
+                None => tracker.record(
+                    original_cmd,
+                    rtk_cmd,
+                    input_tokens,
+                    output_tokens,
+                    elapsed_ms,
+                ),
+            };
         }
     }
 
@@ -3355,6 +3494,48 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn migration_to_filter_name_leaves_old_rows_blank_and_attributed_queries_work() {
+        let conn = Connection::open_in_memory().expect("db");
+        // A database stamped at RecallAccounting (4) — the previous variant
+        // on this base — with the commands table as of that step, no
+        // filter_name.
+        conn.execute_batch("CREATE TABLE commands (
+            id INTEGER PRIMARY KEY, timestamp TEXT NOT NULL, original_cmd TEXT NOT NULL,
+            rtk_cmd TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+            saved_tokens INTEGER NOT NULL, savings_pct REAL NOT NULL,
+            exec_time_ms INTEGER DEFAULT 0, project_path TEXT DEFAULT '', invocation_id TEXT);
+            INSERT INTO commands (id, timestamp, original_cmd, rtk_cmd, input_tokens, output_tokens, saved_tokens, savings_pct)
+            VALUES (1, '2026-12-01T00:00:00Z', 'jj status', 'rtk:toml jj status', 100, 20, 80, 80);
+            PRAGMA user_version = 4;").expect("v4 schema");
+        run_schema_migrations(&conn, MigrationMode::Always).expect("migrate to 5");
+        let tracker = Tracker {
+            conn: Db { conn, behind: None },
+            history_days: DEFAULT_HISTORY_DAYS,
+        };
+        // Old row: blank attribution.
+        let gain = tracker.evolved_gain(3650).expect("gain query");
+        assert!(
+            gain.by_filter.is_empty(),
+            "legacy rows carry no filter attribution"
+        );
+        // New attributed row is counted.
+        tracker
+            .record_with_filter(
+                "jj status",
+                "rtk:toml jj status",
+                1000,
+                100,
+                5,
+                "evolved-jj-status",
+            )
+            .expect("record with filter");
+        let gain = tracker.evolved_gain(3650).expect("gain query");
+        assert_eq!(gain.commands, 1);
+        assert_eq!(gain.saved, 900);
+        assert_eq!(gain.by_filter[0].0, "evolved-jj-status");
     }
 
     #[test]
