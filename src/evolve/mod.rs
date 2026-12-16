@@ -229,26 +229,38 @@ fn match_pattern(base_command: &str) -> String {
     format!("^{}(\\s|$)", words.join("\\s+"))
 }
 
-/// Render one learned filter as TOML. Pure — unit-tested directly.
-fn filter_toml(base_command: &str, count: usize, since_days: u64, cfg: &EvolveConfig) -> String {
-    format!(
+/// Render one learned filter as TOML. `window` is (head, tail, max_lines);
+/// `None` entries omit the cap (observe mode — top of the relaxation ladder).
+/// Pure — unit-tested directly.
+fn filter_toml(
+    base_command: &str,
+    count: usize,
+    since_days: u64,
+    window: (Option<usize>, Option<usize>, Option<usize>),
+) -> String {
+    let (head, tail, max_lines) = window;
+    let mut out = format!(
         "[filters.{name}]\n\
          description = \"learned by rtk evolve: seen {count}x in the last {since_days}d\"\n\
          match_command = '{pattern}'\n\
          strip_ansi = true\n\
          preserve_lines_matching = [\"(?i)(error|failed|panic|exception|fatal)\"]\n\
-         truncate_lines_at = 2000\n\
-         head_lines = {head}\n\
-         tail_lines = {tail}\n\
-         max_lines = {max}\n",
+         truncate_lines_at = 2000\n",
         name = filter_name(base_command),
         count = count,
         since_days = since_days,
         pattern = match_pattern(base_command),
-        head = cfg.head_lines,
-        tail = cfg.tail_lines,
-        max = cfg.max_lines,
-    )
+    );
+    if let Some(h) = head {
+        out.push_str(&format!("head_lines = {h}\n"));
+    }
+    if let Some(t) = tail {
+        out.push_str(&format!("tail_lines = {t}\n"));
+    }
+    if let Some(m) = max_lines {
+        out.push_str(&format!("max_lines = {m}\n"));
+    }
+    out
 }
 
 const EVOLVED_HEADER: &str = "# Auto-learned by `rtk evolve` — do not edit by hand (edits are\n\
@@ -298,7 +310,44 @@ fn tombstone_active(t: &Tombstone, now: u64) -> bool {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LearnedMeta {
     pub learned_at: u64,
+    /// Position on the relaxation ladder: 0 = the conservative learned shape.
+    /// A detected regression first RELAXES the filter (wider windows) and
+    /// resets this baseline; only a regression at the top of the ladder
+    /// revokes. Self-repair before self-amputation.
+    #[serde(default)]
+    pub relax_level: usize,
 }
+
+/// Relaxation ladder: (head, tail, max_lines) per level. Level 0 is the
+/// configured conservative default; the last level drops line caps entirely
+/// (observe mode — ANSI strip and error-line preservation only).
+const RELAX_LADDER: &[(usize, usize, Option<usize>)] = &[
+    (0, 0, None), // placeholder: level 0 uses config values
+    (150, 60, Some(300)),
+    (400, 150, Some(800)),
+    (0, 0, None), // observe mode: no head/tail/max
+];
+
+fn ladder_params(
+    cfg: &EvolveConfig,
+    level: usize,
+) -> (Option<usize>, Option<usize>, Option<usize>) {
+    match level {
+        0 => (
+            Some(cfg.head_lines),
+            Some(cfg.tail_lines),
+            Some(cfg.max_lines),
+        ),
+        3 => (None, None, None),
+        n => {
+            let (h, t, m) = RELAX_LADDER[n.min(RELAX_LADDER.len() - 1)];
+            (Some(h), Some(t), m)
+        }
+    }
+}
+
+/// The last level at which relaxing is possible; beyond it, revoke.
+const MAX_RELAX_LEVEL: usize = RELAX_LADDER.len() - 1;
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct EvolveState {
@@ -434,6 +483,9 @@ pub struct EvolveOutcome {
     /// Learned filters revoked this run because their commands keep erroring:
     /// (base_command, error_count, count).
     pub revoked: Vec<(String, usize, usize)>,
+    /// Filters relaxed this run (regression below the revoke level):
+    /// (base_command, new relax level).
+    pub relaxed: Vec<(String, usize)>,
     pub active_filters: usize,
     pub dry_run: bool,
 }
@@ -663,35 +715,55 @@ fn remove_filter_blocks(targets: &[String]) -> Result<usize> {
     Ok(removed)
 }
 
-fn write_evolved_file(new_filters: &[String]) -> Result<usize> {
+/// Existing filter blocks as (filter_name, block_text), in file order.
+fn read_blocks() -> Vec<(String, String)> {
+    let Some(path) = evolved_filters_path() else {
+        return Vec::new();
+    };
+    let Ok(existing) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    existing
+        .split("\n\n")
+        .filter_map(|b| {
+            let block = b.trim();
+            let header = block.lines().next()?;
+            let name = header
+                .strip_prefix("[filters.")?
+                .strip_suffix(']')?
+                .to_string();
+            Some((name, block.to_string()))
+        })
+        .collect()
+}
+
+/// Write the full block set and re-trust the file (the trust gate keys on
+/// the exact bytes, same as `filters.toml`).
+fn write_blocks(blocks: &[(String, String)]) -> Result<()> {
     let path = evolved_filters_path().context("no config dir")?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    // Keep every previously learned filter block verbatim; append new ones.
     let mut body = String::from(EVOLVED_HEADER);
-    let mut kept = 0usize;
-    for line_block in existing.split("\n\n") {
-        let block = line_block.trim();
-        if block.starts_with("[filters.evolved-") {
-            body.push_str(block);
-            body.push_str("\n\n");
-            kept += 1;
-        }
-    }
-    for f in new_filters {
-        body.push_str(f);
-        body.push('\n');
+    for (_, block) in blocks {
+        body.push_str(block);
+        body.push_str("\n\n");
     }
     std::fs::write(&path, &body)?;
-
-    // Trust the file rtk just wrote so the hook's gate loads it. The hash is
-    // computed from the exact bytes on disk — a later hand edit invalidates
-    // it, same as `filters.toml`.
     let hash = crate::hooks::integrity::compute_hash_bytes(body.as_bytes());
     crate::hooks::trust::trust_filter_with_hash(&path, &hash)
         .context("failed to trust evolved-filters.toml")?;
+    Ok(())
+}
+
+fn write_evolved_file(new_filters: &[String]) -> Result<usize> {
+    let mut blocks = read_blocks();
+    let kept = blocks.len();
+    for (i, f) in new_filters.iter().enumerate() {
+        let name = format!("unnamed-{i}");
+        blocks.push((name, f.trim().to_string()));
+    }
+    write_blocks(&blocks)?;
     Ok(kept + new_filters.len())
 }
 
@@ -714,6 +786,7 @@ pub fn run_evolve(
 
     // --- Regression pass: revoke learned filters whose commands keep erroring.
     let mut revoked: Vec<(String, usize, usize)> = Vec::new();
+    let mut relaxed: Vec<(String, usize)> = Vec::new();
     let existing = evolved_filters_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|c| existing_bases(&c))
@@ -733,8 +806,48 @@ pub fn run_evolve(
             continue;
         };
         if should_revoke(pre, post, learned_at.is_some(), &cfg) {
-            revoked.push((base.clone(), post.1, post.0));
+            let level = state
+                .learned
+                .get(&filter_name(base))
+                .map(|m| m.relax_level)
+                .unwrap_or(0);
+            if level < MAX_RELAX_LEVEL {
+                // Self-repair first: widen the window, reset the baseline.
+                relaxed.push((base.clone(), level + 1));
+            } else {
+                revoked.push((base.clone(), post.1, post.0));
+            }
         }
+    }
+    if !dry_run && !relaxed.is_empty() {
+        let mut blocks = read_blocks();
+        for (base, level) in &relaxed {
+            let name = filter_name(base);
+            let (pre, post) = stats.get(base).copied().unwrap_or(((0, 0), (0, 0)));
+            let block = filter_toml(
+                base,
+                pre.0 + post.0,
+                cfg.since_days,
+                ladder_params(&cfg, *level),
+            );
+            if let Some(slot) = blocks.iter_mut().find(|(n, _)| n == &name) {
+                slot.1 = block.trim().to_string();
+            }
+            state.learned.insert(
+                name.clone(),
+                LearnedMeta {
+                    learned_at: now_epoch(), // new baseline for the next split
+                    relax_level: *level,
+                },
+            );
+            append_log(&format!(
+                "{} relaxed `{}` -> level {} (regression below revoke threshold)",
+                chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+                base,
+                level
+            ));
+        }
+        write_blocks(&blocks)?;
     }
     if !dry_run && !revoked.is_empty() {
         let names: Vec<String> = revoked.iter().map(|(b, _, _)| filter_name(b)).collect();
@@ -773,7 +886,14 @@ pub fn run_evolve(
     if !dry_run && !candidates.is_empty() {
         let blocks: Vec<String> = candidates
             .iter()
-            .map(|c| filter_toml(&c.base_command, c.count, cfg.since_days, &cfg))
+            .map(|c| {
+                filter_toml(
+                    &c.base_command,
+                    c.count,
+                    cfg.since_days,
+                    ladder_params(&cfg, 0),
+                )
+            })
             .collect();
         active = write_evolved_file(&blocks)?;
         for c in &candidates {
@@ -781,6 +901,7 @@ pub fn run_evolve(
                 filter_name(&c.base_command),
                 LearnedMeta {
                     learned_at: now_epoch(),
+                    relax_level: 0,
                 },
             );
             append_log(&format!(
@@ -802,6 +923,7 @@ pub fn run_evolve(
         scanned: report.total_commands,
         candidates,
         revoked,
+        relaxed,
         active_filters: active,
         dry_run,
     })
@@ -965,6 +1087,23 @@ pub fn run(opts: EvolveOpts<'_>) -> Result<()> {
     if quiet {
         return Ok(());
     }
+    if !outcome.relaxed.is_empty() {
+        let verb = if outcome.dry_run {
+            "would relax"
+        } else {
+            "relaxed"
+        };
+        println!(
+            "rtk evolve: {} {} filter{} (self-repair: wider window after regressions):",
+            verb,
+            outcome.relaxed.len(),
+            if outcome.relaxed.len() == 1 { "" } else { "s" }
+        );
+        for (base, level) in &outcome.relaxed {
+            println!("  {base:<28} -> relax level {level}");
+        }
+        println!();
+    }
     if !outcome.revoked.is_empty() {
         let verb = if outcome.dry_run {
             "would revoke"
@@ -1091,7 +1230,7 @@ mod tests {
     fn generated_filter_parses_and_matches() {
         let toml = format!(
             "schema_version = 1\n\n{}",
-            filter_toml("jj status", 12, 30, &cfg())
+            filter_toml("jj status", 12, 30, ladder_params(&cfg(), 0))
         );
         let filters = crate::core::toml_filter::active_filter_summaries(&toml);
         assert_eq!(filters.len(), 1);
@@ -1106,7 +1245,7 @@ mod tests {
     fn generated_filter_truncates_long_output() {
         let toml = format!(
             "schema_version = 1\n\n{}",
-            filter_toml("mytool run", 5, 30, &cfg())
+            filter_toml("mytool run", 5, 30, ladder_params(&cfg(), 0))
         );
         // Route through the real compile path so a schema mistake fails here.
         let parsed = toml::from_str::<toml::Value>(&toml).expect("valid toml");
@@ -1118,8 +1257,8 @@ mod tests {
         let content = format!(
             "{}{}{}",
             EVOLVED_HEADER,
-            filter_toml("jj status", 3, 30, &cfg()),
-            filter_toml("flaky-cmd run", 5, 30, &cfg())
+            filter_toml("jj status", 3, 30, ladder_params(&cfg(), 0)),
+            filter_toml("flaky-cmd run", 5, 30, ladder_params(&cfg(), 0))
         );
         let bases = existing_bases(&content);
         // regex::escape backslashes the hyphen (`flaky\-cmd`); the recovered
@@ -1224,6 +1363,50 @@ mod tests {
             retry_after_days: Some(3),
         };
         assert!(!tombstone_active(&expired, now), "cooldown expired");
+    }
+
+    #[test]
+    fn relax_ladder_widens_then_observes() {
+        let c = cfg();
+        assert_eq!(
+            ladder_params(&c, 0),
+            (Some(50), Some(20), Some(100)),
+            "level 0 = config defaults"
+        );
+        let (h1, t1, m1) = ladder_params(&c, 1);
+        assert!(
+            h1.unwrap() > 50 && t1.unwrap() > 20 && m1.unwrap() > 100,
+            "level 1 wider"
+        );
+        let (h2, _, m2) = ladder_params(&c, 2);
+        assert!(
+            h2.unwrap() > h1.unwrap() && m2.unwrap() > m1.unwrap(),
+            "level 2 wider still"
+        );
+        assert_eq!(
+            ladder_params(&c, 3),
+            (None, None, None),
+            "level 3 = observe mode"
+        );
+        assert_eq!(MAX_RELAX_LEVEL, 3);
+    }
+
+    #[test]
+    fn observe_mode_filter_omits_line_caps() {
+        let toml = filter_toml("jj status", 9, 30, (None, None, None));
+        assert!(!toml.contains("head_lines"));
+        assert!(!toml.contains("tail_lines"));
+        assert!(!toml.contains("max_lines"));
+        assert!(
+            toml.contains("preserve_lines_matching"),
+            "errors still survive"
+        );
+        // …and it still parses as a valid filter file.
+        let full = format!("schema_version = 1\n\n{toml}");
+        assert_eq!(
+            crate::core::toml_filter::active_filter_summaries(&full).len(),
+            1
+        );
     }
 
     #[test]

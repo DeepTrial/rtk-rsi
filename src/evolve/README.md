@@ -73,10 +73,25 @@ rates, and revokes only a genuine regression:
 - post rate ≥ pre rate + `evolve.revoke_error_margin` (default 0.2).
 
 (Legacy filters without a learned-at timestamp get the stricter absolute
-bar of 80% post-learning errors.) Revocation tombstones the base so the next
-cycle does not immediately re-learn it — that would flap. `--relearn` clears
-a tombstone; `--forget` tombstones too ("never learn this");
-`--tombstones` lists them. Every transition lands in `evolve.log`.
+bar of 80% post-learning errors.)
+
+A confirmed regression does NOT immediately revoke — the filter gets
+**relaxed** first, walking a ladder that widens the window until only
+observation remains:
+
+| level | head | tail | max_lines | meaning |
+|---|---|---|---|---|
+| 0 | 50 | 20 | 100 | learned default (config values) |
+| 1 | 150 | 60 | 300 | wider |
+| 2 | 400 | 150 | 800 | wider still |
+| 3 | — | — | — | observe mode: no line caps (ANSI strip + error preservation only) |
+
+Each relaxation resets the pre/post baseline (`learned_at`), so a still-
+regressing filter climbs one rung per cycle, and only a regression in
+observe mode revokes. Revocation cools down rather than disappearing:
+the base becomes learnable again after 3 days, doubling per re-revocation
+(cap 30d). Manual `--forget` stays permanent. `--tombstones` shows each
+cooldown; every transition lands in `evolve.log`.
 
 Complementary shape fix: learned filters carry
 `preserve_lines_matching = ["(?i)(error|failed|panic|exception|fatal)"]`, a
