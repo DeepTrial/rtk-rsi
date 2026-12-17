@@ -1,0 +1,108 @@
+<svg width="980" height="420" viewBox="0 0 980 420" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <style>
+    :root { color-scheme: light dark; }
+    .box     { fill: #f6f8fa; stroke: #d0d7de; }
+    .label   { fill: #24292f; }
+    .sub     { fill: #57606a; }
+    .edge    { stroke: #8c959f; fill: none; }
+    .edgelbl { fill: #57606a; }
+    .accent-learn  { fill: #dafbe1; stroke: #2da44e; }
+    .accent-decide { fill: #fbefff; stroke: #8250df; }
+    .accent-warn   { fill: #fff8c5; stroke: #bf8700; }
+    .accent-revoke { fill: #ffebe9; stroke: #cf222e; }
+    @media (prefers-color-scheme: dark) {
+      .box     { fill: #161b22; stroke: #30363d; }
+      .label   { fill: #e6edf3; }
+      .sub     { fill: #9198a1; }
+      .edge    { stroke: #6e7681; }
+      .edgelbl { fill: #9198a1; }
+      .accent-learn  { fill: #0d2417; stroke: #3fb950; }
+      .accent-decide { fill: #211331; stroke: #a371f7; }
+      .accent-warn   { fill: #2d2a12; stroke: #d29922; }
+      .accent-revoke { fill: #2d1517; stroke: #f85149; }
+    }
+    .title   { font-size: 13px; font-weight: 600; }
+    .small   { font-size: 11px; }
+    .edgeText{ font-size: 10.5px; font-style: italic; }
+    .bw { stroke-width: 1.5; rx: 10; }
+  </style>
+
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" class="edge" fill="#8c959f" stroke="none"/>
+    </marker>
+  </defs>
+
+  <!-- Row 1: forward path -->
+  <rect x="20"  y="60" width="150" height="64" class="box bw" rx="10"/>
+  <text x="95" y="86"  text-anchor="middle" class="label title">Any rtk command</text>
+  <text x="95" y="106" text-anchor="middle" class="sub small">hook or manual</text>
+
+  <rect x="220" y="60" width="160" height="64" class="box bw" rx="10"/>
+  <text x="300" y="86"  text-anchor="middle" class="label title">rtk evolve</text>
+  <text x="300" y="106" text-anchor="middle" class="sub small">detached background run</text>
+
+  <rect x="430" y="60" width="170" height="64" class="box bw" rx="10"/>
+  <text x="515" y="86"  text-anchor="middle" class="label title">Scan session history</text>
+  <text x="515" y="106" text-anchor="middle" class="sub small">same data as rtk discover</text>
+
+  <polygon points="715,36 800,92 715,148 630,92" class="accent-decide bw"/>
+  <text x="715" y="88"  text-anchor="middle" class="label title">Unhandled and</text>
+  <text x="715" y="104" text-anchor="middle" class="label title">frequent?</text>
+
+  <rect x="820" y="36" width="150" height="86" class="accent-learn bw" rx="10"/>
+  <text x="895" y="60" text-anchor="middle" class="label title">Learn filter</text>
+  <text x="895" y="78" text-anchor="middle" class="sub small">evolved-filters.toml</text>
+  <text x="895" y="94" text-anchor="middle" class="sub small">trust-gated, conservative</text>
+  <text x="895" y="110" text-anchor="middle" class="sub small">truncation only</text>
+
+  <!-- Row 2: runtime + feedback -->
+  <rect x="820" y="220" width="150" height="64" class="box bw" rx="10"/>
+  <text x="895" y="246" text-anchor="middle" class="label title">Hook rewrites</text>
+  <text x="895" y="266" text-anchor="middle" class="sub small">cmd → rtk cmd</text>
+
+  <polygon points="560,196 650,252 560,308 470,252" class="accent-warn bw"/>
+  <text x="560" y="248" text-anchor="middle" class="label title">Error</text>
+  <text x="560" y="264" text-anchor="middle" class="label title">regression?</text>
+
+  <rect x="260" y="208" width="170" height="88" class="accent-learn bw" rx="10"/>
+  <text x="345" y="232" text-anchor="middle" class="label title">Relax, not revoke</text>
+  <text x="345" y="250" text-anchor="middle" class="sub small">50/20/100 → 150/60/300</text>
+  <text x="345" y="266" text-anchor="middle" class="sub small">→ 400/150/800 → observe</text>
+  <text x="345" y="282" text-anchor="middle" class="sub small">baseline resets each step</text>
+
+  <rect x="20" y="208" width="170" height="88" class="accent-revoke bw" rx="10"/>
+  <text x="105" y="232" text-anchor="middle" class="label title">Revoke + cooldown</text>
+  <text x="105" y="250" text-anchor="middle" class="sub small">only at the top rung</text>
+  <text x="105" y="266" text-anchor="middle" class="sub small">3d → 6d → … ≤ 30d</text>
+  <text x="105" y="282" text-anchor="middle" class="sub small">manual --forget is permanent</text>
+
+  <!-- forward arrows -->
+  <path d="M 170 92 L 214 92" class="edge" marker-end="url(#arr)"/>
+  <text x="192" y="82" text-anchor="middle" class="edgelbl edgeText">stale &gt; 24h</text>
+  <path d="M 380 92 L 424 92" class="edge" marker-end="url(#arr)"/>
+  <path d="M 600 92 L 624 92" class="edge" marker-end="url(#arr)"/>
+  <path d="M 800 92 L 814 79" class="edge" marker-end="url(#arr)"/>
+  <text x="808" y="66" text-anchor="middle" class="edgelbl edgeText">yes</text>
+  <path d="M 895 122 L 895 214" class="edge" marker-end="url(#arr)"/>
+  <text x="903" y="170" class="edgelbl edgeText">next run of that command</text>
+
+  <!-- feedback arrows -->
+  <path d="M 820 252 L 656 252" class="edge" marker-end="url(#arr)"/>
+  <text x="738" y="242" text-anchor="middle" class="edgelbl edgeText">errors up vs baseline</text>
+  <path d="M 470 252 L 436 252" class="edge" marker-end="url(#arr)"/>
+  <text x="453" y="242" text-anchor="middle" class="edgelbl edgeText">yes</text>
+  <path d="M 190 252 L 254 252" class="edge" marker-end="url(#arr)"/>
+  <text x="222" y="242" text-anchor="middle" class="edgelbl edgeText">still regressing</text>
+
+  <!-- relax recovered: back to hook box -->
+  <path d="M 345 208 C 345 160, 700 160, 816 228" class="edge" marker-end="url(#arr)"/>
+  <text x="560" y="170" text-anchor="middle" class="edgelbl edgeText">quiet again → keeps filtering</text>
+
+  <!-- cooldown expired: back to decision -->
+  <path d="M 105 208 C 105 340, 715 340, 715 152" class="edge" marker-end="url(#arr)" stroke-dasharray="5 4"/>
+  <text x="420" y="352" text-anchor="middle" class="edgelbl edgeText">cooldown expired → eligible to learn again</text>
+
+  <!-- decision no path -->
+  <text x="715" y="170" text-anchor="middle" class="edgelbl edgeText">no → nothing changes</text>
+</svg>

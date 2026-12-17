@@ -51,18 +51,9 @@ revoke_error_margin = 0.2
 
 ## How it works
 
-```mermaid
-flowchart LR
-    A[any rtk command] -->|stale > 24h| B[rtk evolve, detached]
-    B --> C[scan session history]
-    C --> D{unhandled + frequent?}
-    D -->|yes| E[learn truncation filter<br/>~/.config/rtk/evolved-filters.toml]
-    E --> F[hook rewrites to rtk cmd]
-    F -->|error regression| G[relax: wider window]
-    G -->|still regressing| H[revoke + cooldown 3d-30d]
-    G -->|quiet| F
-    H -->|cooldown expired| D
-```
+<picture>
+  <img src="assets/evolve-loop.svg" alt="rtk evolve loop: trigger → scan history → learn filter → hook applies → relax/revoke feedback">
+</picture>
 
 Learned filters live in `~/.config/rtk/evolved-filters.toml` (rtk-owned, trust-gated); your hand-written `filters.toml` is never touched. Full module doc: [`src/evolve/README.md`](src/evolve/README.md).
 
